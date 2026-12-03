@@ -39,6 +39,64 @@ class BudgetExhaustedError(RuntimeError):
 # (key_pool.mark_ag_used), а следующий шаг берёт любой другой живой.
 AG_MAX_TOTAL_TOKENS = 100_000
 
+# Жёсткий лимит на один запуск Antigravity: суммарные токены (вход вместе с
+# кэшем + выход). Google агента на этой квоте не останавливает — контекст растёт
+# от шага к шагу, и один запуск «сделай игру» мог прочитать 700K+ токенов.
+# За такое превышение проект блокируют, поэтому лимит держим сами (см. TokenBudget).
+AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 100_000) or 100_000))
+
+
+def _usage_tokens(usage) -> int:
+    """Сколько токенов пришлось на один отчёт usage (вход вместе с кэшем + выход)."""
+    if usage is None:
+        return 0
+
+    def _num(name: str) -> int:
+        try:
+            return int(getattr(usage, name, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    total = _num("total_tokens")
+    if total > 0:
+        return total
+    return _num("total_input_tokens") + _num("total_output_tokens")
+
+
+class TokenBudget:
+    """
+    Жёсткий лимит токенов на один запуск Antigravity.
+
+    Google не обрывает агента на квоте 100K, поэтому лимит держим сами. Запуск
+    отменяется, когда сумма уже перевалила порог или когда следующий шаг
+    гарантированно её перевалит: он не может быть дешевле предыдущего, потому что
+    история шагов только растёт.
+
+    В событии step.stop приходят два отчёта: usage — расход взаимодействия
+    накопленным итогом, step_usage — расход самого шага. Считаем по обоим и берём
+    максимум, чтобы ни при каком из вариантов не занизить расход.
+    """
+
+    def __init__(self, limit: int):
+        self.limit = max(1, int(limit))
+        self.cumulative = 0    # суммарно за запуск по данным API
+        self.last_step = 0     # токены последнего шага
+        self.exceeded = False  # запуск остановлен по лимиту
+        self._sum_steps = 0
+        self._prev = 0
+
+    def update(self, usage=None, step_usage=None) -> None:
+        step_total = _usage_tokens(step_usage)
+        self._sum_steps += step_total
+        reported = max(_usage_tokens(usage), self._sum_steps)
+        if reported > self.cumulative:
+            self.cumulative = reported
+        self.last_step = max(step_total, self.cumulative - self._prev)
+        self._prev = self.cumulative
+
+    def would_exceed_next(self) -> bool:
+        return self.cumulative > self.limit or (self.cumulative + self.last_step) > self.limit
+
 
 def _approx_tokens(text: str) -> int:
     return max(0, (len(text or "") + 2) // 3)
@@ -133,6 +191,7 @@ async def _observe_interaction(
     ag_model: str,
     status_callback=None,
     timeout_sec: float = 300.0,
+    budget: TokenBudget | None = None,
 ) -> tuple[object, str]:
     loop = asyncio.get_running_loop()
     start_ts = time.monotonic()
@@ -179,6 +238,20 @@ async def _observe_interaction(
                 while logged_steps < len(steps):
                     logger.info(f"🧩 [ANTIGRAVITY STEP #{logged_steps + 1}] {_describe_step(steps[logged_steps])}")
                     logged_steps += 1
+
+                # Жёсткий лимит: расход виден только по usage взаимодействия,
+                # поэтому последний шаг оцениваем по приросту с прошлого опроса.
+                if budget is not None:
+                    budget.update(getattr(interaction, "usage", None), None)
+                    if budget.would_exceed_next():
+                        budget.exceeded = True
+                        logger.error(
+                            f"🛑 [AG HARD LIMIT] Запуск {interaction_id} остановлен: потрачено "
+                            f"{budget.cumulative} ток., последний шаг {budget.last_step}, "
+                            f"лимит {budget.limit}"
+                        )
+                        await _cancel_interaction_safe(api_keys, assigned_key, interaction_id)
+                        return interaction, "".join(streamed_text_parts)
 
                 status_raw = str(getattr(interaction, "status", "")).lower().strip()
                 elapsed = time.monotonic() - start_ts
@@ -281,6 +354,21 @@ async def _observe_interaction(
                             tot = getattr(u, "total_tokens", None) or 0
                             logger.info(f"   ↳ [STEP #{live_step_num} TOKENS] in={inp} cached={cac} out={out} total={tot}")
 
+                        # Жёсткий лимит: шаг уже оплачен, но следующий гарантированно
+                        # выведет сумму за квоту — отменяем запуск, не дожидаясь его.
+                        if budget is not None:
+                            budget.update(getattr(ev, "usage", None), getattr(ev, "step_usage", None))
+                            if budget.would_exceed_next():
+                                budget.exceeded = True
+                                logger.error(
+                                    f"🛑 [AG HARD LIMIT] Запуск {interaction_id} остановлен на шаге "
+                                    f"#{live_step_num}: потрачено {budget.cumulative} ток., "
+                                    f"последний шаг {budget.last_step}, лимит {budget.limit}"
+                                )
+                                await _cancel_interaction_safe(api_keys, assigned_key, interaction_id)
+                                got_terminal_event = True
+                                break
+
                     elif etype in ("interaction.completed", "interaction.incomplete", "interaction.failed", "interaction.cancelled"):
                         event_interaction = getattr(ev, "interaction", None)
                         got_terminal_event = True
@@ -370,6 +458,10 @@ async def _observe_interaction(
             if got_terminal_event or st_raw in ("completed", "incomplete", "failed", "cancelled") or any(k in st_raw for k in ("complete", "fail", "cancel")):
                 return final_obj, "".join(streamed_text_parts)
 
+        # Запуск уже отменён по жёсткому лимиту — не переподключаемся к нему заново.
+        if budget is not None and budget.exceeded:
+            return final_obj, "".join(streamed_text_parts)
+
         await asyncio.sleep(1.5)
 
 
@@ -436,11 +528,21 @@ async def run_antigravity_agent(
     if need_network:
         tools.extend([{"type": "google_search"}, {"type": "url_context"}])
 
-    if est_tokens > AG_MAX_TOTAL_TOKENS:
-        logger.warning(
-            f"⚠️ [AG BUDGET] Стартовый промпт уже ~{est_tokens} ток. — "
-            f"это больше лимита {AG_MAX_TOTAL_TOKENS}. Режем историю и curl-список."
+    # Жёсткий лимит на запуск: не больше квоты и не больше бюджета, который выделил
+    # вызывающий (шаг плана получает свою долю). Google агента не останавливает,
+    # поэтому проверяем сами — до отправки и на каждом шаге.
+    hard_limit = max(1, min(AG_HARD_TOKEN_LIMIT, int(max_total_tokens or AG_HARD_TOKEN_LIMIT)))
+    if est_tokens > hard_limit:
+        raise BudgetExhaustedError(
+            f"Стартовый запрос ~{est_tokens} ток. больше жёсткого лимита {hard_limit} ток. — "
+            f"запрос к Antigravity не отправлен."
         )
+    if est_tokens * 2 > hard_limit:
+        logger.warning(
+            f"⚠️ [AG HARD LIMIT] Стартовый промпт ~{est_tokens} ток. — на второй шаг "
+            f"лимита {hard_limit} уже может не хватить."
+        )
+    budget = TokenBudget(hard_limit)
 
     new_interaction_id = None
 
@@ -484,6 +586,7 @@ async def run_antigravity_agent(
             ag_model=ag_model,
             status_callback=status_callback,
             timeout_sec=AG_INTERACTION_TIMEOUT_SEC,
+            budget=budget,
         )
 
         status_raw = str(getattr(interaction, "status", "")).lower().strip()
@@ -496,6 +599,19 @@ async def run_antigravity_agent(
             f"вышло(out)={usage['output']} | всего(total)={usage['total']}"
         )
 
+        # Финальная сверка: если по шагам usage не приходил, превышение видно только здесь.
+        budget.update(getattr(interaction, "usage", None), None)
+        if not budget.exceeded and budget.cumulative > budget.limit:
+            budget.exceeded = True
+            logger.error(
+                f"🛑 [AG HARD LIMIT] Запуск {new_interaction_id} превысил лимит {budget.limit} ток. "
+                f"(потрачено {budget.cumulative}) — по шагам usage не приходил, вовремя остановить не удалось."
+            )
+        if budget.cumulative <= 0:
+            logger.warning(
+                "⚠️ [AG HARD LIMIT] API не сообщил расход токенов — жёсткий лимит проверить не удалось."
+            )
+
         # Ключ израсходовал TPM (до 100K за один вызов) — сразу на минуту из
         # ротации. Ставим ДО скачивания файлов: следующий шаг плана не должен
         # успеть взять тот же ключ, пока идёт синхронизация.
@@ -503,7 +619,13 @@ async def run_antigravity_agent(
         # на этом ключе сразу упрётся в 429.
         key_pool.mark_ag_used(assigned_key)
 
-        if "cancel" in status_raw:
+        if budget.exceeded:
+            # Отмена по лимиту — не сбой: отдаём то, что агент успел сделать.
+            logger.error(
+                f"🛑 [AG HARD LIMIT] Запуск остановлен по жёсткому лимиту {budget.limit} ток. "
+                f"| потрачено {budget.cumulative} ток."
+            )
+        elif "cancel" in status_raw:
             raise RuntimeError("Google прервал выполнение задачи в песочнице (status=cancelled).")
 
         if "fail" in status_raw:
@@ -513,7 +635,7 @@ async def run_antigravity_agent(
         raw_text = _extract_text_any(interaction, streamed_fallback=streamed_text)
         output_text, sync_matches = _extract_and_normalize_sync_tags(raw_text)
 
-        if "incomplete" in status_raw and not sync_matches and env_id and selected_files:
+        if ("incomplete" in status_raw or budget.exceeded) and not sync_matches and env_id and selected_files:
             try:
                 env_files = await list_environment_files(api_keys, env_id, key_index=assigned_key)
                 selected_norm = {
@@ -629,7 +751,18 @@ async def run_antigravity_agent(
                             file_urls[clean_path] = file_url
                             break
 
-        if "incomplete" in status_raw:
+        if budget.exceeded:
+            if output_text.strip():
+                output_text += (
+                    f"\n\n[Остановлен по жёсткому лимиту {budget.limit} токенов — "
+                    f"часть работы сохранена.]"
+                )
+            else:
+                raise BudgetExhaustedError(
+                    f"Запуск остановлен по жёсткому лимиту {budget.limit} токенов "
+                    f"(потрачено {budget.cumulative}) до выдачи ответа."
+                )
+        elif "incomplete" in status_raw:
             if output_text.strip():
                 output_text += f"\n\n[Достигнут лимит {max_total_tokens} токенов — часть работы сохранена.]"
             else:
