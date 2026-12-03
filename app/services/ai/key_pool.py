@@ -231,7 +231,10 @@ class GeminiKeyPool:
     def _save_state_locked(self):
         try:
             os.makedirs(os.path.dirname(self._state_file), exist_ok=True)
-            tmp = self._state_file + ".tmp"
+            # Временный файл уникален для процесса: WS- и HTTP-сервер пишут один и
+            # тот же state одновременно (на старте оба проверяют ключи), и общий
+            # ".tmp" давал гонку с подменой/потерей записи.
+            tmp = f"{self._state_file}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self._state, f, ensure_ascii=False)
             os.replace(tmp, self._state_file)
@@ -264,6 +267,7 @@ class GeminiKeyPool:
         with self._lock:
             entry = self._entry_locked(model, key_index)
             entry["exhausted_until"] = time.time() + duration_seconds
+            entry.pop("dead", None)  # новая пауза заменяет прежнюю причину («заблокирован»)
             entry["errors_today"] = int(entry.get("errors_today", 0)) + 1
             self._save_state_locked()
         logger.warning(f"🚫 [Key Pool] ({_norm_model(model)}) Ключ #{key_index} в паузе на {duration_seconds/60:.0f} мин.")
@@ -283,6 +287,7 @@ class GeminiKeyPool:
         with self._lock:
             entry = self._entry_locked("antigravity", key_index)
             entry["exhausted_until"] = time.time() + secs
+            entry.pop("dead", None)
             entry["last_used"] = time.time()
             self._save_state_locked()
         logger.info(
@@ -296,7 +301,36 @@ class GeminiKeyPool:
         with self._lock:
             entry = self._entry_locked(model, key_index)
             entry["exhausted_until"] = 0.0
+            entry.pop("dead", None)
             self._save_state_locked()
+
+    def mark_alive(self, key_index: int):
+        """
+        Ключ только что подтвердил работоспособность (проверка при старте) —
+        снимаем с него пометку «заблокирован» по всем моделям.
+
+        Короткие паузы (rate limit, TPM Antigravity) не трогаем: их мог выставить
+        другой процесс прямо сейчас, и снятие паузы отправило бы в ключ запрос,
+        который гарантированно упрётся в лимит.
+        """
+        if not self.keys:
+            return
+        cleared = 0
+        with self._lock:
+            self._ensure_today_locked()
+            models_map = self._state.setdefault("models", {})
+            for m in list(models_map.keys()):
+                entry = self._entry_locked(m, key_index)
+                if entry.pop("dead", False):
+                    entry["exhausted_until"] = 0.0
+                    cleared += 1
+            if cleared:
+                self._save_state_locked()
+        if cleared:
+            logger.info(
+                f"✅ [Key Pool] Ключ {format_key_label(self.keys, key_index)} снова в ротации "
+                f"(проверка при старте сняла блокировку)"
+            )
 
     def is_usable(self, key_index: int, model: str = "antigravity") -> bool:
         if not self.keys:
@@ -519,16 +553,26 @@ class GeminiKeyPool:
     def get_available_key(self, exclude_index: int = None, model: str = "antigravity") -> int:
         return self.get_next_key(exclude_index=exclude_index, model=model)
 
-    def mark_dead_all_models(self, key_index: int, duration_seconds: float = 86400):
+    def mark_dead_all_models(self, key_index: int, duration_seconds: float = 86400, extra_models=None):
+        """
+        Блокирует ключ для всех моделей (по умолчанию на сутки).
+
+        extra_models — модели, которых ещё нет в state (например, текущие модели
+        из настроек при проверке ключей на старте): по ним пауза тоже выставляется.
+        """
         if not self.keys:
             return
         with self._lock:
             until = time.time() + duration_seconds
             models_map = self._state.setdefault("models", {})
             all_models = set(models_map.keys()) | {"antigravity", "gemini-3.5-flash-lite"}
+            for m in (extra_models or ()):
+                if m:
+                    all_models.add(_norm_model(m))
             for m in all_models:
                 entry = self._entry_locked(m, key_index)
                 entry["exhausted_until"] = until
+                entry["dead"] = True
                 entry["errors_today"] = int(entry.get("errors_today", 0)) + 10
             self._save_state_locked()
         logger.error(
