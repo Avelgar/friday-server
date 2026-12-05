@@ -6,13 +6,25 @@ import asyncio
 import logging
 import threading
 import urllib.parse
-from collections import deque
-from .key_pool import GeminiKeyPool, create_genai_client, extract_interaction_text, extract_usage_tokens
+from .key_pool import (
+    GeminiKeyPool,
+    create_genai_client,
+    extract_interaction_text,
+    extract_usage_tokens,
+    is_transient_error,
+    run_in_ai_executor,
+)
 from .prompts import AGENT_SYSTEM_INSTRUCTION
 from .router import format_stateless_prompt_parts
 from .model_config import get_models_config, normalize_model_name
 
 logger = logging.getLogger("AI_Service")
+# --- Настройки наблюдения за песочницей ---
+# Сколько живёт одна песочница. 300с не хватало: агент с 6 файлами работал 4+ минуты.
+AG_INTERACTION_TIMEOUT_SEC = float(os.environ.get("AG_INTERACTION_TIMEOUT_SEC", 600))
+# Сколько раз переподключаться к стриму, прежде чем уйти в polling, и база backoff.
+STREAM_MAX_ERRORS = max(1, int(os.environ.get("AG_STREAM_MAX_ERRORS", 4)))
+STREAM_RECONNECT_BASE_DELAY = 2.0
 SYS_DIRS = {".", "..", "usr", "bin", "lib", "lib64", "lib32", "libx32", "sbin", "proc", "sys", "dev", "etc", "var", "boot", "run", "srv", "snap", "media", "mnt"}
 
 
@@ -20,69 +32,74 @@ class BudgetExhaustedError(RuntimeError):
     """Остановка по потолку max_total_tokens."""
 
 
-class AsyncAntigravityLimiter:
-    """Асинхронное скользящее окно RPM и TPM (60 сек) с учётом total (включая cached)."""
+# Лимиты Antigravity (на один ключ): 100K TPM и 100 запросов в сутки.
+# Внутренний лимитер на 92K TPM удалён: он считал TPM по всем ключам сразу и
+# заставлял сервер спать, хотя рядом простаивали 13 свободных ключей. Теперь
+# TPM считается на ключ: после каждого вызова ключ уходит в минуту
+# (key_pool.mark_ag_used), а следующий шаг берёт любой другой живой.
+AG_MAX_TOTAL_TOKENS = 100_000
 
-    def __init__(self, max_rpm: int = 50, max_tpm: int = 92_000, min_headroom: int = 45_000):
-        self.max_rpm = max_rpm
-        self.max_tpm = max_tpm
-        self.min_headroom = min_headroom
-        self._lock = asyncio.Lock()
-        self._entries: deque[list] = deque()
-
-    def _prune(self, now: float) -> None:
-        cutoff = now - 60.0
-        while self._entries and self._entries[0][0] < cutoff:
-            self._entries.popleft()
-
-    async def acquire(self, estimated_tokens: int, status_callback=None) -> list:
-        need = max(self.min_headroom, estimated_tokens)
-        while True:
-            sleep_for = 0.0
-            used_tpm = 0
-            async with self._lock:
-                now = time.monotonic()
-                self._prune(now)
-                used_rpm = len(self._entries)
-                used_tpm = sum(item[1] for item in self._entries)
-
-                if used_rpm < self.max_rpm and (used_tpm + need <= self.max_tpm or used_rpm == 0):
-                    slot = [now, estimated_tokens]
-                    self._entries.append(slot)
-                    return slot
-
-                if self._entries:
-                    sleep_for = max(1.0, (self._entries[0][0] + 60.5) - now)
-                else:
-                    sleep_for = 1.0
-
-            logger.info(f"⏳ [AG LIMITER] Окно TPM заполнено ({used_tpm}/{self.max_tpm}), ждём {sleep_for:.1f}с...")
-            if status_callback:
-                await status_callback({"status": f"Ожидание сброса окна TPM ({sleep_for:.0f}с)..."})
-            await asyncio.sleep(sleep_for)
-
-    async def finalize(self, slot: list, actual_total_tokens: int) -> None:
-        if actual_total_tokens <= 0:
-            return
-        async with self._lock:
-            slot[0] = time.monotonic()
-            slot[1] = actual_total_tokens
+# Жёсткий лимит на один запуск Antigravity: суммарные токены (вход вместе с
+# кэшем + выход). Google агента на этой квоте не останавливает — контекст растёт
+# от шага к шагу, и один запуск «сделай игру» мог прочитать 700K+ токенов.
+# За такое превышение проект блокируют, поэтому лимит держим сами (см. TokenBudget).
+AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 100_000) or 100_000))
 
 
-ag_limiter = AsyncAntigravityLimiter(max_rpm=50, max_tpm=92_000, min_headroom=45_000)
+def _usage_tokens(usage) -> int:
+    """Сколько токенов пришлось на один отчёт usage (вход вместе с кэшем + выход)."""
+    if usage is None:
+        return 0
+
+    def _num(name: str) -> int:
+        try:
+            return int(getattr(usage, name, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    total = _num("total_tokens")
+    if total > 0:
+        return total
+    return _num("total_input_tokens") + _num("total_output_tokens")
+
+
+class TokenBudget:
+    """
+    Жёсткий лимит токенов на один запуск Antigravity.
+
+    Google не обрывает агента на квоте 100K, поэтому лимит держим сами. Запуск
+    отменяется, когда сумма уже перевалила порог или когда следующий шаг
+    гарантированно её перевалит: он не может быть дешевле предыдущего, потому что
+    история шагов только растёт.
+
+    В событии step.stop приходят два отчёта: usage — расход взаимодействия
+    накопленным итогом, step_usage — расход самого шага. Считаем по обоим и берём
+    максимум, чтобы ни при каком из вариантов не занизить расход.
+    """
+
+    def __init__(self, limit: int):
+        self.limit = max(1, int(limit))
+        self.cumulative = 0    # суммарно за запуск по данным API
+        self.last_step = 0     # токены последнего шага
+        self.exceeded = False  # запуск остановлен по лимиту
+        self._sum_steps = 0
+        self._prev = 0
+
+    def update(self, usage=None, step_usage=None) -> None:
+        step_total = _usage_tokens(step_usage)
+        self._sum_steps += step_total
+        reported = max(_usage_tokens(usage), self._sum_steps)
+        if reported > self.cumulative:
+            self.cumulative = reported
+        self.last_step = max(step_total, self.cumulative - self._prev)
+        self._prev = self.cumulative
+
+    def would_exceed_next(self) -> bool:
+        return self.cumulative > self.limit or (self.cumulative + self.last_step) > self.limit
 
 
 def _approx_tokens(text: str) -> int:
     return max(0, (len(text or "") + 2) // 3)
-
-
-def _is_dead_project_error(err_str: str) -> bool:
-    return (
-        "'quota_limit_value': '0'" in err_str
-        or "ApiRequestsPerMinutePerProjectPerRegion" in err_str
-        or "API_KEY_INVALID" in err_str
-        or "401" in err_str
-    )
 
 
 def _describe_step(step) -> str:
@@ -161,7 +178,7 @@ def _extract_text_any(interaction, streamed_fallback: str = "") -> str:
 async def _cancel_interaction_safe(api_keys: list[str], key_index: int, interaction_id: str):
     try:
         c = create_genai_client(api_keys, key_index, timeout=10000, with_retry_opt=False)
-        await asyncio.wait_for(asyncio.to_thread(c.interactions.cancel, id=interaction_id), timeout=10.0)
+        await asyncio.wait_for(run_in_ai_executor(c.interactions.cancel, id=interaction_id), timeout=10.0)
         logger.info(f"🛑 [GOOGLE CANCELLED] Отменили {interaction_id}")
     except Exception:
         pass
@@ -174,6 +191,7 @@ async def _observe_interaction(
     ag_model: str,
     status_callback=None,
     timeout_sec: float = 300.0,
+    budget: TokenBudget | None = None,
 ) -> tuple[object, str]:
     loop = asyncio.get_running_loop()
     start_ts = time.monotonic()
@@ -184,6 +202,7 @@ async def _observe_interaction(
     streamed_text_parts: list[str] = []
     consecutive_errors = 0
     use_streaming = True
+    stream_client = None
 
     while True:
         remaining = deadline - time.monotonic()
@@ -201,7 +220,7 @@ async def _observe_interaction(
                 poll_count += 1
                 try:
                     interaction = await asyncio.wait_for(
-                        asyncio.to_thread(poll_client.interactions.get, id=interaction_id),
+                        run_in_ai_executor(poll_client.interactions.get, id=interaction_id),
                         timeout=25.0,
                     )
                     consecutive_errors = 0
@@ -220,6 +239,20 @@ async def _observe_interaction(
                     logger.info(f"🧩 [ANTIGRAVITY STEP #{logged_steps + 1}] {_describe_step(steps[logged_steps])}")
                     logged_steps += 1
 
+                # Жёсткий лимит: расход виден только по usage взаимодействия,
+                # поэтому последний шаг оцениваем по приросту с прошлого опроса.
+                if budget is not None:
+                    budget.update(getattr(interaction, "usage", None), None)
+                    if budget.would_exceed_next():
+                        budget.exceeded = True
+                        logger.error(
+                            f"🛑 [AG HARD LIMIT] Запуск {interaction_id} остановлен: потрачено "
+                            f"{budget.cumulative} ток., последний шаг {budget.last_step}, "
+                            f"лимит {budget.limit}"
+                        )
+                        await _cancel_interaction_safe(api_keys, assigned_key, interaction_id)
+                        return interaction, "".join(streamed_text_parts)
+
                 status_raw = str(getattr(interaction, "status", "")).lower().strip()
                 elapsed = time.monotonic() - start_ts
                 if poll_count % 6 == 0:
@@ -233,9 +266,14 @@ async def _observe_interaction(
         stop_event = threading.Event()
         stream_holder = {"stream": None}
 
+        # Клиент переиспользуем между реконнектами: создание нового на каждый
+        # обрыв — это новый httpx-пул соединений и лишний «ключ в лог», а не лечение.
+        if stream_client is None:
+            stream_client = create_genai_client(api_keys, assigned_key, timeout=120000, with_retry_opt=False)
+        sc = stream_client
+
         def _stream_worker():
             try:
-                sc = create_genai_client(api_keys, assigned_key, timeout=120000, with_retry_opt=False)
                 get_kwargs = {"id": interaction_id, "stream": True}
                 if last_event_id:
                     get_kwargs["last_event_id"] = last_event_id
@@ -264,7 +302,7 @@ async def _observe_interaction(
                 except Exception:
                     pass
 
-        worker_task = asyncio.create_task(asyncio.to_thread(_stream_worker))
+        worker_task = asyncio.create_task(run_in_ai_executor(_stream_worker))
         event_interaction = None
         got_terminal_event = False
 
@@ -316,6 +354,21 @@ async def _observe_interaction(
                             tot = getattr(u, "total_tokens", None) or 0
                             logger.info(f"   ↳ [STEP #{live_step_num} TOKENS] in={inp} cached={cac} out={out} total={tot}")
 
+                        # Жёсткий лимит: шаг уже оплачен, но следующий гарантированно
+                        # выведет сумму за квоту — отменяем запуск, не дожидаясь его.
+                        if budget is not None:
+                            budget.update(getattr(ev, "usage", None), getattr(ev, "step_usage", None))
+                            if budget.would_exceed_next():
+                                budget.exceeded = True
+                                logger.error(
+                                    f"🛑 [AG HARD LIMIT] Запуск {interaction_id} остановлен на шаге "
+                                    f"#{live_step_num}: потрачено {budget.cumulative} ток., "
+                                    f"последний шаг {budget.last_step}, лимит {budget.limit}"
+                                )
+                                await _cancel_interaction_safe(api_keys, assigned_key, interaction_id)
+                                got_terminal_event = True
+                                break
+
                     elif etype in ("interaction.completed", "interaction.incomplete", "interaction.failed", "interaction.cancelled"):
                         event_interaction = getattr(ev, "interaction", None)
                         got_terminal_event = True
@@ -328,15 +381,54 @@ async def _observe_interaction(
                 elif kind == "err":
                     err_obj = payload
                     err_low = str(err_obj).lower()
-                    if any(w in err_low for w in ("stream", "unexpected keyword", "invalid_argument", "not implemented")):
-                        logger.warning(f"⚠️ [STREAM UNSUPPORTED] Переключаемся на polling: {err_obj}")
+                    err_status = getattr(err_obj, "code", None) or getattr(err_obj, "status_code", None)
+                    try:
+                        err_status = int(err_status)
+                    except (TypeError, ValueError):
+                        err_status = None
+
+                    # 400 FAILED_PRECONDITION / invalid_request на стриме не лечится
+                    # реконнектом: повтор с тем же last_event_id даст тот же ответ.
+                    # Уходим в polling СРАЗУ и БЕЗ last_event_id (иначе Google снова
+                    # ответит 400), чтобы не сжигать минуту из дедлайна песочницы.
+                    client_error = (
+                        err_status is not None and 400 <= err_status < 500 and err_status != 429
+                    ) or any(
+                        w in err_low
+                        for w in (
+                            "invalid_argument",
+                            "invalid_request",
+                            "precondition",
+                            "failed_precondition",
+                            "unexpected keyword",
+                            "not implemented",
+                            "unsupported",
+                        )
+                    )
+                    if client_error:
+                        logger.warning(
+                            f"⚠️ [STREAM UNSUPPORTED] {type(err_obj).__name__}: {str(err_obj)[:200]} "
+                            f"→ переключаемся на polling без last_event_id"
+                        )
                         use_streaming = False
+                        last_event_id = None
+                        consecutive_errors = 0
                         break
+
                     consecutive_errors += 1
-                    logger.warning(f"⚠️ [STREAM RECONNECT {consecutive_errors}/6] {err_obj}")
-                    if consecutive_errors >= 6:
+                    transient = is_transient_error(err_obj)
+                    logger.warning(
+                        f"⚠️ [STREAM RECONNECT {consecutive_errors}/{STREAM_MAX_ERRORS}] "
+                        f"{'временная ошибка' if transient else 'ошибка'}: {str(err_obj)[:200]}"
+                    )
+                    if consecutive_errors >= STREAM_MAX_ERRORS:
+                        logger.warning("⚠️ [STREAM GIVE UP] Слишком много обрывов стрима → polling")
                         use_streaming = False
-                    await asyncio.sleep(2.0)
+                        last_event_id = None
+                        break
+                    # backoff: 2с, 4с, 8с... (но не дольше дедлайна песочницы)
+                    delay = min(STREAM_RECONNECT_BASE_DELAY * (2 ** (consecutive_errors - 1)), 10.0)
+                    await asyncio.sleep(min(delay, max(0.5, deadline - time.monotonic() - 1.0)))
                     break
 
         finally:
@@ -356,7 +448,7 @@ async def _observe_interaction(
         checked = None
         try:
             check_client = create_genai_client(api_keys, assigned_key, timeout=30000)
-            checked = await asyncio.wait_for(asyncio.to_thread(check_client.interactions.get, id=interaction_id), timeout=25.0)
+            checked = await asyncio.wait_for(run_in_ai_executor(check_client.interactions.get, id=interaction_id), timeout=25.0)
         except Exception as ge:
             logger.warning(f"⚠️ [GET FINAL INTERACTION ERR] {ge}")
 
@@ -365,6 +457,10 @@ async def _observe_interaction(
             st_raw = str(getattr(final_obj, "status", "")).lower().strip()
             if got_terminal_event or st_raw in ("completed", "incomplete", "failed", "cancelled") or any(k in st_raw for k in ("complete", "fail", "cancel")):
                 return final_obj, "".join(streamed_text_parts)
+
+        # Запуск уже отменён по жёсткому лимиту — не переподключаемся к нему заново.
+        if budget is not None and budget.exceeded:
+            return final_obj, "".join(streamed_text_parts)
 
         await asyncio.sleep(1.5)
 
@@ -382,11 +478,15 @@ async def run_antigravity_agent(
     selected_files: list = None,
     line_ranges: str = "",
     need_network: bool = False,
-    max_total_tokens: int = 85_000,
+    max_total_tokens: int = AG_MAX_TOTAL_TOKENS,
+    per_request_key: bool = True,
     **kwargs,
 ):
     model_tag = "antigravity"
-    if assigned_key is None or not key_pool.is_usable(assigned_key, model=model_tag):
+    # Каждый новый запуск песочницы — на самом свободном ключе пула.
+    if per_request_key:
+        assigned_key = key_pool.pick_key_for_request(model=model_tag, avoid_index=assigned_key)
+    elif assigned_key is None or not key_pool.is_usable(assigned_key, model=model_tag):
         assigned_key = key_pool.get_best_key(model=model_tag)
 
     ag_model = normalize_model_name(get_models_config()["antigravity_model"])
@@ -428,7 +528,22 @@ async def run_antigravity_agent(
     if need_network:
         tools.extend([{"type": "google_search"}, {"type": "url_context"}])
 
-    slot = await ag_limiter.acquire(est_tokens, status_callback=status_callback)
+    # Жёсткий лимит на запуск: не больше квоты и не больше бюджета, который выделил
+    # вызывающий (шаг плана получает свою долю). Google агента не останавливает,
+    # поэтому проверяем сами — до отправки и на каждом шаге.
+    hard_limit = max(1, min(AG_HARD_TOKEN_LIMIT, int(max_total_tokens or AG_HARD_TOKEN_LIMIT)))
+    if est_tokens > hard_limit:
+        raise BudgetExhaustedError(
+            f"Стартовый запрос ~{est_tokens} ток. больше жёсткого лимита {hard_limit} ток. — "
+            f"запрос к Antigravity не отправлен."
+        )
+    if est_tokens * 2 > hard_limit:
+        logger.warning(
+            f"⚠️ [AG HARD LIMIT] Стартовый промпт ~{est_tokens} ток. — на второй шаг "
+            f"лимита {hard_limit} уже может не хватить."
+        )
+    budget = TokenBudget(hard_limit)
+
     new_interaction_id = None
 
     try:
@@ -453,7 +568,7 @@ async def run_antigravity_agent(
 
         create_client = create_genai_client(api_keys, assigned_key, timeout=25000)
         interaction = await asyncio.wait_for(
-            asyncio.to_thread(create_client.interactions.create, **req_kwargs),
+            run_in_ai_executor(create_client.interactions.create, **req_kwargs),
             timeout=30.0
         )
 
@@ -470,14 +585,13 @@ async def run_antigravity_agent(
             interaction_id=new_interaction_id,
             ag_model=ag_model,
             status_callback=status_callback,
-            timeout_sec=300.0,
+            timeout_sec=AG_INTERACTION_TIMEOUT_SEC,
+            budget=budget,
         )
 
         status_raw = str(getattr(interaction, "status", "")).lower().strip()
         usage = extract_usage_tokens(interaction)
         new_in = max(0, usage["input"] - usage["cached"])
-        total_for_limiter = max(est_tokens, usage["total"])
-        await ag_limiter.finalize(slot, total_for_limiter)
 
         logger.info(
             f"📊 [AG FINAL TOKENS] ключ=#{assigned_key} | статус={status_raw} | "
@@ -485,7 +599,33 @@ async def run_antigravity_agent(
             f"вышло(out)={usage['output']} | всего(total)={usage['total']}"
         )
 
-        if "cancel" in status_raw:
+        # Финальная сверка: если по шагам usage не приходил, превышение видно только здесь.
+        budget.update(getattr(interaction, "usage", None), None)
+        if not budget.exceeded and budget.cumulative > budget.limit:
+            budget.exceeded = True
+            logger.error(
+                f"🛑 [AG HARD LIMIT] Запуск {new_interaction_id} превысил лимит {budget.limit} ток. "
+                f"(потрачено {budget.cumulative}) — по шагам usage не приходил, вовремя остановить не удалось."
+            )
+        if budget.cumulative <= 0:
+            logger.warning(
+                "⚠️ [AG HARD LIMIT] API не сообщил расход токенов — жёсткий лимит проверить не удалось."
+            )
+
+        # Ключ израсходовал TPM (до 100K за один вызов) — сразу на минуту из
+        # ротации. Ставим ДО скачивания файлов: следующий шаг плана не должен
+        # успеть взять тот же ключ, пока идёт синхронизация.
+        # Это НЕ mark_success: снимать паузу здесь нельзя, следующий запрос
+        # на этом ключе сразу упрётся в 429.
+        key_pool.mark_ag_used(assigned_key)
+
+        if budget.exceeded:
+            # Отмена по лимиту — не сбой: отдаём то, что агент успел сделать.
+            logger.error(
+                f"🛑 [AG HARD LIMIT] Запуск остановлен по жёсткому лимиту {budget.limit} ток. "
+                f"| потрачено {budget.cumulative} ток."
+            )
+        elif "cancel" in status_raw:
             raise RuntimeError("Google прервал выполнение задачи в песочнице (status=cancelled).")
 
         if "fail" in status_raw:
@@ -495,7 +635,7 @@ async def run_antigravity_agent(
         raw_text = _extract_text_any(interaction, streamed_fallback=streamed_text)
         output_text, sync_matches = _extract_and_normalize_sync_tags(raw_text)
 
-        if "incomplete" in status_raw and not sync_matches and env_id and selected_files:
+        if ("incomplete" in status_raw or budget.exceeded) and not sync_matches and env_id and selected_files:
             try:
                 env_files = await list_environment_files(api_keys, env_id, key_index=assigned_key)
                 selected_norm = {
@@ -529,7 +669,7 @@ async def run_antigravity_agent(
                     try:
                         dl_client = create_genai_client(api_keys, assigned_key, timeout=60000, with_retry_opt=False)
                         file_data = await asyncio.wait_for(
-                            asyncio.to_thread(dl_client.environments.files.download, environment=env_id, path=path_to_get),
+                            run_in_ai_executor(dl_client.environments.files.download, environment=env_id, path=path_to_get),
                             timeout=60.0
                         )
                         content = file_data.read() if hasattr(file_data, "read") else file_data
@@ -575,7 +715,7 @@ async def run_antigravity_agent(
                     real_paths_in_env = []
                     try:
                         top_resp = await asyncio.wait_for(
-                            asyncio.to_thread(env_client.environments.files.list, environment=env_id, path="", recursive=False),
+                            run_in_ai_executor(env_client.environments.files.list, environment=env_id, path="", recursive=False),
                             timeout=30.0
                         )
                         for top_f in getattr(top_resp, "files", []) or []:
@@ -587,7 +727,7 @@ async def run_antigravity_agent(
                                 real_paths_in_env.append(getattr(top_f, "path", None) or tname)
                             else:
                                 sub_resp = await asyncio.wait_for(
-                                    asyncio.to_thread(env_client.environments.files.list, environment=env_id, path=tname, recursive=True),
+                                    run_in_ai_executor(env_client.environments.files.list, environment=env_id, path=tname, recursive=True),
                                     timeout=30.0
                                 )
                                 for sf_item in getattr(sub_resp, "files", []) or []:
@@ -611,9 +751,18 @@ async def run_antigravity_agent(
                             file_urls[clean_path] = file_url
                             break
 
-        key_pool.mark_success(assigned_key, model=model_tag)
-
-        if "incomplete" in status_raw:
+        if budget.exceeded:
+            if output_text.strip():
+                output_text += (
+                    f"\n\n[Остановлен по жёсткому лимиту {budget.limit} токенов — "
+                    f"часть работы сохранена.]"
+                )
+            else:
+                raise BudgetExhaustedError(
+                    f"Запуск остановлен по жёсткому лимиту {budget.limit} токенов "
+                    f"(потрачено {budget.cumulative}) до выдачи ответа."
+                )
+        elif "incomplete" in status_raw:
             if output_text.strip():
                 output_text += f"\n\n[Достигнут лимит {max_total_tokens} токенов — часть работы сохранена.]"
             else:
@@ -641,9 +790,7 @@ async def run_antigravity_agent(
             await _cancel_interaction_safe(api_keys, assigned_key, new_interaction_id)
         raise
     except Exception as e:
-        err_str = str(e)
-        if _is_dead_project_error(err_str):
-            key_pool.mark_dead_all_models(assigned_key)
+        key_pool.register_key_error(assigned_key, model=model_tag, exc=e)
         raise
 
 
@@ -651,7 +798,7 @@ async def list_environment_files(api_keys: list[str], env_id: str, key_index: in
     client = create_genai_client(api_keys, key_index or 0, timeout=30000)
     items = []
     top_resp = await asyncio.wait_for(
-        asyncio.to_thread(client.environments.files.list, environment=env_id, path="", recursive=False),
+        run_in_ai_executor(client.environments.files.list, environment=env_id, path="", recursive=False),
         timeout=30.0
     )
     for top_f in getattr(top_resp, "files", []) or []:
@@ -664,7 +811,7 @@ async def list_environment_files(api_keys: list[str], env_id: str, key_index: in
             items.append({"path": spath, "name": os.path.basename(spath), "size": int(getattr(top_f, "size_bytes", 0) or 0)})
         else:
             sub_resp = await asyncio.wait_for(
-                asyncio.to_thread(client.environments.files.list, environment=env_id, path=tname, recursive=True),
+                run_in_ai_executor(client.environments.files.list, environment=env_id, path=tname, recursive=True),
                 timeout=30.0
             )
             for sf_item in getattr(sub_resp, "files", []) or []:
@@ -681,7 +828,7 @@ async def list_environment_files(api_keys: list[str], env_id: str, key_index: in
 async def download_environment_file(api_keys: list[str], env_id: str, remote_path: str, chat_uid: str, key_index: int = 0):
     dl_client = create_genai_client(api_keys, key_index or 0, timeout=60000, with_retry_opt=False)
     file_data = await asyncio.wait_for(
-        asyncio.to_thread(dl_client.environments.files.download, environment=env_id, path=remote_path),
+        run_in_ai_executor(dl_client.environments.files.download, environment=env_id, path=remote_path),
         timeout=60.0
     )
     content = file_data.read() if hasattr(file_data, "read") else file_data
@@ -721,5 +868,5 @@ async def upload_file_to_environment(api_keys: list[str], env_id: str, local_ser
                 overwrite=True
             )
 
-    await asyncio.wait_for(asyncio.to_thread(_do_upload), timeout=180.0)
+    await asyncio.wait_for(run_in_ai_executor(_do_upload), timeout=180.0)
     return clean_remote
