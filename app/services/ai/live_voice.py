@@ -23,7 +23,7 @@ async def generate_static_audio(api_keys, text, voice_name="Aoede", assistant_na
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=mapped_voice)))
     )
     audio_data = bytearray()
-    cm = client.aio.live.connect(model="models/gemini-3.8-live", config=config)
+    cm = client.aio.live.connect(model="models/gemini-4-live", config=config)
     session = None
     try:
         session = await asyncio.wait_for(cm.__aenter__(), timeout=10.0)
@@ -59,7 +59,7 @@ async def generate_static_audio_stream(api_keys, text, voice_name="Aoede", assis
         system_instruction=types.Content(parts=[types.Part.from_text(text=sys_instr)]),
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=mapped_voice)))
     )
-    cm = client.aio.live.connect(model="models/gemini-3.8-live", config=config)
+    cm = client.aio.live.connect(model="models/gemini-4-live", config=config)
     session = None
     try:
         session = await asyncio.wait_for(cm.__aenter__(), timeout=10.0)
@@ -160,7 +160,7 @@ async def generate_audio_stream(api_keys, prompt_text, system_instruction, allow
             config_kwargs["history_config"] = types.HistoryConfig(initial_history_in_client_content=True)
 
         config = types.LiveConnectConfig(**config_kwargs)
-        cm = client.aio.live.connect(model="models/gemini-3.8-live", config=config)
+        cm = client.aio.live.connect(model="models/gemini-4-live", config=config)
         session = None
         sender_task = None
 
@@ -322,7 +322,7 @@ async def generate_audio_stream_realtime(api_keys, prompt_text, system_instructi
             config_kwargs["history_config"] = types.HistoryConfig(initial_history_in_client_content=True)
 
         config = types.LiveConnectConfig(**config_kwargs)
-        cm = client.aio.live.connect(model="models/gemini-3.8-live", config=config)
+        cm = client.aio.live.connect(model="models/gemini-4-live", config=config)
         session = None
         sender_task = None
 
