@@ -10,8 +10,9 @@ from app.http_server.routes_get import do_GET
 from app.http_server.routes_post import do_POST
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-    pass
-
+    request_queue_size = 256
+    daemon_threads = True
+    
 class HTTPRequestHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     
