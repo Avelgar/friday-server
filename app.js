@@ -103,23 +103,23 @@ function connectWebSocket() {
 }
 
 async function verifyToken() {
-    const token = localStorage.getItem('token'); 
-    const savedLogin = localStorage.getItem('userLogin'); 
+    const token = localStorage.getItem('token');
+    const savedLogin = localStorage.getItem('userLogin');
     if (!token || !savedLogin) return false;
-    try { 
-        const r = await fetch(`/verify_token?token=${encodeURIComponent(token)}`); 
-        const d = await r.json(); 
-        if (r.ok && d.status === 'success') { 
-            userLogin = d.user_login; 
-            return true; 
-        } else { 
-            localStorage.removeItem('token'); 
-            localStorage.removeItem('userLogin'); 
-            userLogin = null; 
-            return false; 
-        } 
-    } catch (e) { 
-        return false; 
+    try {
+        const r = await fetch('/verify_token', { headers: { 'Authorization': 'Bearer ' + token } });
+        const d = await r.json();
+        if (r.ok && d.status === 'success') {
+            userLogin = d.user_login;
+            return true;
+        } else {
+            localStorage.removeItem('token');
+            localStorage.removeItem('userLogin');
+            userLogin = null;
+            return false;
+        }
+    } catch (e) {
+        return false;
     }
 }
 

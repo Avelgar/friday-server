@@ -103,8 +103,13 @@ def do_GET(self):
             finally: conn.close()
         else: self.redirect('/?message=no_token')
     elif path.startswith('/verify_token'):
-        token = query_params.get('token', [None])[0]
-        if not token: return self.send_json(401, {"status": "error", "message": "Токен не предоставлен"})
+        auth_header = self.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            token = auth_header[7:].strip()
+        else:
+            token = query_params.get('token', [None])[0]
+        if not token:
+            return self.send_json(401, {"status": "error", "message": "Токен не предоставлен"})
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=['HS256'])
             conn = get_db_connection()

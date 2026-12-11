@@ -2,6 +2,14 @@
 // ui.js - Интерфейс, Чат и Уведомления
 // ==========================================
 
+function cleanSpeechMarkers(text) {
+    if (!text) return '';
+    return String(text)
+        .replace(/<\s*no\s*speech\s*>/gi, '')
+        .replace(/\{\s*pause\s*\}/gi, '')
+        .replace(/\s{2,}/g, ' ');
+}
+
 function showNotification(msg, type = 'success') { 
     const n = document.getElementById('notification'); 
     document.getElementById('notification-text').textContent = msg; 
@@ -32,18 +40,38 @@ function renderEmptyChat() {
 
 function updateAuthUI() {
     const ab = document.querySelector('.auth-buttons'); if (!ab) return;
-    if (userLogin) { 
-        ab.innerHTML = `<div class="user-info"><span class="user-login">${userLogin}</span><button class="auth-btn logout-btn" type="button">Выйти</button></div>`;
-        document.querySelector('.logout-btn').addEventListener('click', logout); 
-        document.getElementById('clear-history').style.display = 'none'; 
-    } else { 
-        ab.innerHTML = `<button class="auth-btn register-btn" type="button">Регистрация</button><button class="auth-btn login-btn" type="button">Войти</button>`;
-        document.querySelector('.register-btn').addEventListener('click', openRegisterModal); 
-        document.querySelector('.login-btn').addEventListener('click', openLoginModal); 
-        document.getElementById('clear-history').style.display = 'flex'; 
+    ab.textContent = '';
+    if (userLogin) {
+        const info = document.createElement('div');
+        info.className = 'user-info';
+        const span = document.createElement('span');
+        span.className = 'user-login';
+        span.textContent = userLogin;
+        const btn = document.createElement('button');
+        btn.className = 'auth-btn logout-btn';
+        btn.type = 'button';
+        btn.textContent = 'Выйти';
+        btn.addEventListener('click', logout);
+        info.appendChild(span);
+        info.appendChild(btn);
+        ab.appendChild(info);
+        document.getElementById('clear-history').style.display = 'none';
+    } else {
+        const regBtn = document.createElement('button');
+        regBtn.className = 'auth-btn register-btn';
+        regBtn.type = 'button';
+        regBtn.textContent = 'Регистрация';
+        regBtn.addEventListener('click', openRegisterModal);
+        const loginBtn = document.createElement('button');
+        loginBtn.className = 'auth-btn login-btn';
+        loginBtn.type = 'button';
+        loginBtn.textContent = 'Войти';
+        loginBtn.addEventListener('click', openLoginModal);
+        ab.appendChild(regBtn);
+        ab.appendChild(loginBtn);
+        document.getElementById('clear-history').style.display = 'flex';
     }
 }
-
 async function loadDialogs() {
     const token = localStorage.getItem('token');
     if (!token) { document.getElementById('dialogList').innerHTML = '<div class="dialog-item active" data-id="local"><span>Гостевой диалог</span></div>'; return; }
@@ -92,7 +120,7 @@ async function selectDialog(dialogId) {
                 else {
                     let displayText = ""; 
                     msg.text.split('⸵').forEach(action => { const sep = action.indexOf('|'); displayText += (sep !== -1 ? action.substring(sep + 1).trim() : action) + '\n\n'; });
-                    if (displayText.trim()) addMessage('assistant', displayText.trim(), true, msg.id);
+                    if (displayText.trim()) addMessage('assistant', cleanSpeechMarkers(displayText).trim(), true, msg.id);
                 }
             });
             if (data.history.length === 0) renderEmptyChat();
@@ -139,25 +167,34 @@ window.deleteMessage = async function(msgId) {
 }
 
 function addMessage(role, content, skipHistory = false, msgId = null) {
+    const displayContent = (role === 'assistant') ? cleanSpeechMarkers(content).trim() : content;
+    if (role === 'assistant' && !displayContent) return;
+
     const chatMessages = document.getElementById('chatMessages');
     const emptyChat = chatMessages.querySelector('.empty-chat');
     if (emptyChat) emptyChat.remove();
     const messageElement = document.createElement('div');
     messageElement.classList.add('message', role === 'user' ? 'user-message' : 'bot-message');
-    const actualMsgId = msgId || (Date.now().toString() + Math.floor(Math.random()*1000).toString());
-    
-    if (content === '🎤 [Слушаю...]') { pendingBubbleId = 'msg_' + actualMsgId; messageElement.id = pendingBubbleId; } 
-    else messageElement.id = 'msg_' + actualMsgId;
+    const rawMsgId = msgId || (Date.now().toString() + Math.floor(Math.random() * 1000).toString());
+    const safeId = String(rawMsgId).replace(/[^a-zA-Z0-9_-]/g, '');
+
+    if (displayContent === '🎤 [Слушаю...]') { pendingBubbleId = 'msg_' + safeId; messageElement.id = pendingBubbleId; }
+    else messageElement.id = 'msg_' + safeId;
 
     const timeString = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     function escapeHtml(text) { return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;"); }
-    
-    let actionsHtml = (!content.includes('🎤') && !content.includes('⏳')) ? `<div class="message-actions"><button onclick="editMessage('${actualMsgId}')" title="Редактировать"><i class="fas fa-pencil-alt"></i></button><button onclick="deleteMessage('${actualMsgId}')" title="Удалить"><i class="fas fa-trash"></i></button></div>` : '';
-    messageElement.innerHTML = `<div>${escapeHtml(content)}</div><div class="message-time">${timeString}</div>${actionsHtml}`;
+
+    let actionsHtml = (!displayContent.includes('🎤') && !displayContent.includes('⏳')) ? `<div class="message-actions"><button onclick="editMessage('${safeId}')" title="Редактировать"><i class="fas fa-pencil-alt"></i></button><button onclick="deleteMessage('${safeId}')" title="Удалить"><i class="fas fa-trash"></i></button></div>` : '';
+    messageElement.innerHTML = `<div>${escapeHtml(displayContent)}</div><div class="message-time">${timeString}</div>${actionsHtml}`;
     chatMessages.appendChild(messageElement); chatMessages.scrollTop = chatMessages.scrollHeight;
-    
-    if (!localStorage.getItem('token') && !skipHistory && role === 'user' && !content.includes('🎤') && !content.includes('⏳')) { messageHistory.push({ role: role, content: content, timestamp: new Date().toISOString() }); localStorage.setItem('guestMessageHistory', JSON.stringify(messageHistory)); } 
-    else if (!localStorage.getItem('token') && !skipHistory && role === 'assistant') { messageHistory.push({ role: role, content: content, timestamp: new Date().toISOString() }); localStorage.setItem('guestMessageHistory', JSON.stringify(messageHistory)); }
+
+    if (!localStorage.getItem('token') && !skipHistory && role === 'user' && !displayContent.includes('🎤') && !displayContent.includes('⏳')) {
+        messageHistory.push({ role: role, content: displayContent, timestamp: new Date().toISOString() });
+        localStorage.setItem('guestMessageHistory', JSON.stringify(messageHistory));
+    } else if (!localStorage.getItem('token') && !skipHistory && role === 'assistant') {
+        messageHistory.push({ role: role, content: displayContent, timestamp: new Date().toISOString() });
+        localStorage.setItem('guestMessageHistory', JSON.stringify(messageHistory));
+    }
 }
 
 function updatePendingBubble(text) {
@@ -235,10 +272,8 @@ function handleIncomingStreamData(data) {
         }
 
         const msgId = data.message_id || data.ui_msg_id;
-        
-        // Проверяем, является ли это сообщение финальным (пустой текст и нет действий)
         const isFinal = !data.text && (!data.actions || data.actions.length === 0);
-        
+
         if (isFinal) {
             vadState = 'idle';
             pendingBubbleId = null;
@@ -250,7 +285,6 @@ function handleIncomingStreamData(data) {
         if (data.text && msgId !== ignoredMessageId) {
             const bubbleId = msgId ? 'msg_' + msgId : null;
             let existingBubble = bubbleId ? document.getElementById(bubbleId) : null;
-            // Если это сообщение пользователя и есть незавершённый пузырь — привязываем к нему
             if (!existingBubble && data.sender === 'Вы' && pendingBubbleId) {
                 existingBubble = document.getElementById(pendingBubbleId);
                 if (existingBubble && msgId) {
@@ -261,17 +295,19 @@ function handleIncomingStreamData(data) {
                 let firstDiv = existingBubble.querySelector('div:first-child');
                 let currentText = firstDiv.textContent;
                 if (data.sender === 'Вы' || currentText.includes('[Аудиосообщение]') || currentText.includes('⏳') || currentText.includes('🎤')) {
-                    firstDiv.textContent = data.text;
+                    firstDiv.textContent = (data.sender === 'Вы') ? data.text : cleanSpeechMarkers(data.text).trim();
                 } else {
-                    firstDiv.textContent += data.text;
+                    firstDiv.textContent = cleanSpeechMarkers(currentText + data.text);
                 }
                 document.getElementById('chatMessages').scrollTop = document.getElementById('chatMessages').scrollHeight;
                 if (!localStorage.getItem('token') && messageHistory.length > 0 && messageHistory[messageHistory.length - 1].role === 'assistant') {
-                    messageHistory[messageHistory.length - 1].content += data.text; localStorage.setItem('guestMessageHistory', JSON.stringify(messageHistory));
+                    messageHistory[messageHistory.length - 1].content = firstDiv.textContent;
+                    localStorage.setItem('guestMessageHistory', JSON.stringify(messageHistory));
                 }
             } else {
                 const role = (data.sender === 'Вы') ? 'user' : 'assistant';
-                addMessage(role, data.text, false, msgId);
+                const textToAdd = (role === 'assistant') ? cleanSpeechMarkers(data.text).trim() : data.text;
+                if (textToAdd) addMessage(role, textToAdd, false, msgId);
             }
         }
     }
