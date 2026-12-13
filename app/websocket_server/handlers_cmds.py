@@ -514,8 +514,33 @@ async def handle_command(websocket, data):
                             for act in real_actions:
                                 a_type = act.get('action_type', '')
                                 a_val = str(act.get('action_value', '')).strip()
+                                cmd_id = str(uuid.uuid4())
+                                now_ts = time.time()
+                                expires_at = int(now_ts + state.COMMAND_TTL)
+
+                                act_with_id = dict(act)
+                                act_with_id["command_id"] = cmd_id
+                                act_with_id["expires_at"] = expires_at
+
+                                if user_id and tgt_ws != websocket:
+                                    state.pending_commands[cmd_id] = {
+                                        "user_id": user_id,
+                                        "initiator_ws": websocket,
+                                        "initiator_name": sender_name,
+                                        "target_ws": tgt_ws,
+                                        "target_device": tgt_name,
+                                        "action_type": a_type,
+                                        "action_value": a_val,
+                                        "dialog_id": dialog_id,
+                                        "created_at": now_ts,
+                                        "expires_at": float(expires_at),
+                                        "completed": False,
+                                    }
+
                                 if a_type == "название диалога":
                                     action_label = f"⚡ [Действие]: название диалога — «{a_val}»"
+                                elif tgt_ws != websocket:
+                                    action_label = f"📤 Команда отправлена на «{tgt_name}»: {a_type} — {a_val}" if a_val else f"📤 Команда отправлена на «{tgt_name}»: {a_type}"
                                 else:
                                     action_label = f"⚡ [Действие на «{tgt_name}»]: {a_type} — {a_val}" if a_val else f"⚡ [Действие на «{tgt_name}»]: {a_type}"
 
@@ -535,10 +560,12 @@ async def handle_command(websocket, data):
                                     "dialog_id": dialog_id,
                                     "message_id": action_msg_id,
                                     "user_msg_id": user_msg_id if tgt_ws == websocket else None,
+                                    "command_id": cmd_id,
+                                    "expires_at": expires_at,
                                     "sender": "Действие",
                                     "device_name": tgt_name,
                                     "text": action_label,
-                                    "actions": [act]
+                                    "actions": [act_with_id]
                                 })
 
                                 if user_id:
@@ -547,6 +574,7 @@ async def handle_command(websocket, data):
                                         "dialog_id": dialog_id,
                                         "message_id": action_msg_id,
                                         "user_msg_id": user_msg_id if sender_ws != tgt_ws else None,
+                                        "command_id": cmd_id,
                                         "sender": "Действие",
                                         "device_name": tgt_name,
                                         "text": action_label,
@@ -558,6 +586,7 @@ async def handle_command(websocket, data):
                                         "dialog_id": dialog_id,
                                         "message_id": action_msg_id,
                                         "user_msg_id": user_msg_id,
+                                        "command_id": cmd_id,
                                         "sender": "Действие",
                                         "device_name": tgt_name,
                                         "text": action_label,
@@ -645,3 +674,95 @@ async def handle_command(websocket, data):
         if cursor: await cursor.close()
         if conn: conn.close()
         active_media_queues.pop(data.get('ui_msg_id', ''), None)
+
+async def handle_action_result(websocket, data):
+    """Принимает от клиента-исполнителя фактический результат (success/denied/error) без вызова ИИ."""
+    session = state.ws_sessions.get(websocket)
+    if not session or not session.get("user_id"):
+        logger.warning("[ACTION_RESULT] Отклонён пакет от неавторизованного сокета")
+        return
+
+    now_ts = time.time()
+    # Чистим старые записи старше 5*TTL, чтобы не копить мусор в RAM
+    stale_ids = [cid for cid, info in state.pending_commands.items() if now_ts - info["created_at"] > state.COMMAND_TTL * 5]
+    for cid in stale_ids:
+        state.pending_commands.pop(cid, None)
+
+    cmd_id = str(data.get("command_id", "")).strip()
+    cmd_info = state.pending_commands.get(cmd_id)
+    if not cmd_info:
+        logger.warning(f"[ACTION_RESULT] Неизвестный или удалённый command_id={cmd_id}")
+        return
+
+    # Проверка аккаунта и конкретного сокета-исполнителя
+    if cmd_info["user_id"] != session["user_id"] or cmd_info["target_ws"] != websocket:
+        logger.warning(f"[ACTION_RESULT] Подмена отправителя/сокета для command_id={cmd_id}")
+        return
+
+    # Отклоняем повторные результаты
+    if cmd_info["completed"]:
+        logger.warning(f"[ACTION_RESULT] Повторный результат для command_id={cmd_id} отклонён")
+        return
+
+    # Отклоняем просроченные результаты
+    if now_ts > cmd_info["expires_at"]:
+        cmd_info["completed"] = True
+        logger.warning(f"[ACTION_RESULT] Просроченный результат для command_id={cmd_id} отклонён")
+        return
+
+    cmd_info["completed"] = True
+    raw_status = str(data.get("status", "")).strip().lower()
+    status = raw_status if raw_status in ("success", "denied", "error") else "error"
+    details = str(data.get("details") or data.get("message") or "").strip()
+
+    tgt_name = cmd_info["target_device"]
+    act_type = cmd_info["action_type"]
+    act_val = cmd_info["action_value"]
+    val_part = f" ({act_val})" if act_val else ""
+
+    if status == "success":
+        status_text = f"✅ Клиент «{tgt_name}» подтвердил выполнение: {act_type}{val_part}"
+    elif status == "denied":
+        reason = f" — {details}" if details else ""
+        status_text = f"⛔ Клиент «{tgt_name}» отклонил выполнение: {act_type}{val_part}{reason}"
+    else:
+        reason = f": {details}" if details else ""
+        status_text = f"❌ Ошибка на «{tgt_name}» при выполнении {act_type}{val_part}{reason}"
+
+    logger.info(f"[ACTION_RESULT] {cmd_id} | {status} | {status_text}")
+
+    # Сохраняем в БД (sender='Действие', поэтому в контекст ИИ не попадёт)
+    dialog_id = cmd_info.get("dialog_id")
+    if dialog_id:
+        conn = None
+        cursor = None
+        try:
+            conn = await get_async_db_connection()
+            cursor = await conn.cursor()
+            await cursor.execute(
+                "INSERT INTO messages (sender, device_name, text, dialog_id) VALUES ('Действие', %s, %s, %s)",
+                (tgt_name, status_text, dialog_id)
+            )
+            await conn.commit()
+        except Exception as e:
+            logger.error(f"[ACTION_RESULT DB ERROR] {e}")
+        finally:
+            if cursor:
+                await cursor.close()
+            if conn:
+                conn.close()
+
+    payload = {
+        "type": "action_result",
+        "command_id": cmd_id,
+        "dialog_id": dialog_id,
+        "device_name": tgt_name,
+        "action_type": act_type,
+        "action_value": act_val,
+        "status": status,
+        "details": details,
+        "text": status_text,
+    }
+
+    # Пересылаем инициатору и всем активным устройствам аккаунта (кроме исполнителя)
+    await broadcast_to_user(cmd_info["user_id"], payload, exclude_ws=websocket)

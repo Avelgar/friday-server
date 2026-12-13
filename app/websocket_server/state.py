@@ -17,3 +17,6 @@ last_ping_times = {}
 # прямо во время долгой задачи Antigravity (клиент видел «Disconnected»),
 # и клиент тут же переподключался + повторял create_chat -> гонка в БД.
 PING_TIMEOUT = 240
+
+pending_commands = {}
+COMMAND_TTL = 120.0

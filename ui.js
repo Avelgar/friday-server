@@ -333,6 +333,12 @@ function handleIncomingStreamData(data) {
 
     if (data.type === 'audio_chunk') playPCM24kHz(data.audio_base64);
     if (data.type === 'notification') showNotification(data.message, data.level || 'info');
+    if (data.type === 'action_result') {
+        if (!data.dialog_id || !currentDialogId || String(data.dialog_id) === String(currentDialogId)) {
+            addMessage('assistant', data.text, false, 'res_' + data.command_id);
+        }
+        showNotification(data.text, data.status === 'success' ? 'success' : 'error');
+    }
 }
 
 document.getElementById('clear-history').addEventListener('click', clearHistory);

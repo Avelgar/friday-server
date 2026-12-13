@@ -14,6 +14,7 @@ from app.websocket_server.handlers_cmds import (
     handle_audio_chunk,
     handle_video_chunk,
     handle_audio_end,
+    handle_action_result,
 )
 from app.websocket_server.handlers_antigravity_crud import (
     handle_antigravity_get_chats,
@@ -84,6 +85,8 @@ async def websocket_handler(websocket):
                 msg_type = data.get("type")
                 if msg_type == "ping":
                     continue
+                elif msg_type == "action_result":
+                    asyncio.create_task(handle_action_result(websocket, data))
                 elif msg_type in ("auth", "web_client_auth", "account_sync") or ("token" in data and "command" not in data and "command_to_device" not in data):
                     asyncio.create_task(handle_auth(websocket, data))
                 elif msg_type == "get_chats":
