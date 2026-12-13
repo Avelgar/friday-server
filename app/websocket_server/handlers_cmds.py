@@ -1,4 +1,5 @@
 import base64
+import uuid
 import logging
 import asyncio
 import aiomysql
