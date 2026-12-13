@@ -437,13 +437,18 @@ async def handle_command(websocket, data):
         async with audio_lock:
             async for chunk in generator:
                 if chunk["type"] == "user_text":
-                    final_user_text_full += chunk["text"] + " "
-                    logger.info(f"[STT] Пользователь: {chunk['text'].strip()}")
+                    user_piece = chunk.get("text") or ""
+                    if not user_piece:
+                        continue
+                    final_user_text_full += user_piece + " "
+                    logger.info(f"[STT] Пользователь: {user_piece.strip()}")
                     if sender_ws:
                         await async_send(sender_ws, {"type": "user_transcription", "ui_msg_id": ui_msg_id, "text": final_user_text_full.strip()})
 
                 elif chunk["type"] == "bot_text":
-                    text_chunk = chunk["text"]
+                    text_chunk = chunk.get("text") or ""
+                    if not text_chunk:
+                        continue
                     if "call:send_device_commands" in text_chunk or "send_device_commands{" in text_chunk:
                         continue
                     if "⚡" in text_chunk or "[Действие" in text_chunk or "action_type" in text_chunk:
@@ -472,7 +477,6 @@ async def handle_command(websocket, data):
                             "text": text_chunk,
                             "actions": []
                         }, exclude_ws=websocket)
-
                 elif chunk["type"] == "commands":
                     if chunk["commands"]:
                         has_commands = True
