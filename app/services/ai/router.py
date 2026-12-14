@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from google.genai import types
 from .key_pool import (
     GeminiKeyPool,
+    _extract_status_code,
     classify_key_error,
     create_genai_client,
     is_transient_error,
@@ -26,15 +27,32 @@ DIRECT_HISTORY_CHAR_BUDGET = 12000
 ANTIGRAVITY_HISTORY_CHAR_BUDGET = 5000
 PLANNER_FILES_CHAR_BUDGET = 200_000
 PLANNER_RETRY_CHAR_BUDGET = 60_000
-PLANNER_HTTP_TIMEOUT_MS = 120_000
-PLANNER_WAIT_TIMEOUT_SEC = 125.0
-PLANNER_ATTEMPTS = 3
-PLANNER_RETRY_DELAYS = (3.0, 8.0)
+PLANNER_WAIT_TIMEOUT_SEC = max(15.0, float(os.environ.get("PLANNER_TIMEOUT_SEC", 50.0) or 50.0))
+PLANNER_HTTP_TIMEOUT_MS = int(max(10_000, (PLANNER_WAIT_TIMEOUT_SEC - 5.0) * 1000))
+PLANNER_ATTEMPTS = 4
+PLANNER_RETRY_DELAYS = (1.5, 2.0, 3.0)
+PLANNER_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "PLANNER_FALLBACK_MODELS",
+        "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+    ).split(",")
+    if m.strip()
+]
 UPLOADS_DIR = "/opt/friday/storage/uploads"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 CALL_PREFIXES = ("[CALL_PLANNER", "[CALL_ANTIGRAVITY", "[ESCALATE_ANTIGRAVITY")
 DECIDE_PREFIXES = CALL_PREFIXES + ("[GET_FILES", "[GET_TREE", "[DELETE:")
 CMD_PREFIXES = ("[RUN_COMMAND", "CMD.EXE", "POWERSHELL", "CHCP ", "```CMD", "```POWERSHELL")
+_ASK_USER_TAG_RE = re.compile(r"\[ASK_USER:[^\]]*\]", re.IGNORECASE)
+
+
+def _is_model_unavailable_error(exc) -> bool:
+    status = _extract_status_code(exc)
+    if status == 404:
+        return True
+    low = str(exc or "").lower()
+    return ("not found" in low or "not supported" in low) and "model" in low
 
 
 def _compress_history_entries(
@@ -52,12 +70,21 @@ def _compress_history_entries(
     collected: list[tuple[str, str]] = []
     used_chars = 0
     seen_latest_tool = False
+    seen_pairs: set[tuple[str, str]] = set()
 
     for m in reversed(tail):
         r = m.get("role") or "user"
         txt = (m.get("text") or "").strip()
+        if r == "agent":
+            txt = _ASK_USER_TAG_RE.sub("", txt).strip()
         if not txt:
             continue
+
+        # Убираем дублирующиеся сообщения пользователя/инструмента, засоряющие контекст
+        dedup_key = (r, txt)
+        if dedup_key in seen_pairs:
+            continue
+        seen_pairs.add(dedup_key)
 
         if r in ("tool", "system"):
             cap = old_tool_cap if seen_latest_tool else latest_tool_cap
@@ -119,6 +146,7 @@ def format_stateless_prompt_parts(
     project_tree: str = None,
     file_manifest: list = None,
     selected_files: list = None,
+    embedded_files_block: str = "",
 ) -> dict:
     tree_block = ""
     if project_tree and project_tree.strip():
@@ -139,13 +167,15 @@ def format_stateless_prompt_parts(
             lines.append(f"[{label}]: {txt}")
         history_block = "# Недавний контекст:\n" + "\n\n".join(lines)
 
+    files_block = embedded_files_block.strip() if embedded_files_block else ""
     task_block = f"# Задача этого шага:\n{prompt_text}"
 
-    sections = [b for b in (tree_block, manifest_block, history_block, task_block) if b]
+    sections = [b for b in (tree_block, manifest_block, files_block, history_block, task_block) if b]
     return {
         "full_text": "\n\n".join(sections),
         "tree": tree_block,
         "manifest": manifest_block,
+        "files": files_block,
         "history": history_block,
         "task": task_block,
     }
@@ -629,7 +659,7 @@ async def run_direct(
         tree_txt = project_tree.strip()
         if len(tree_txt) > 5000:
             tree_txt = tree_txt[:5000] + "\n...[дерево обрезано]..."
-        context_sections.append(f"ДЕРЕВО ПРОЕТА:\n{tree_txt}" if False else f"ДЕРЕВО ПРОЕКТА:\n{tree_txt}")
+        context_sections.append(f"ДЕРЕВО ПРОЕКТА:\n{tree_txt}")
     else:
         context_sections.append("ДЕРЕВО ПРОЕКТА: отсутствует (при необходимости запроси [GET_TREE]).")
 
@@ -805,15 +835,14 @@ async def run_planner(
     assigned_key: int = None,
     per_request_key: bool = True,
 ) -> dict:
-    """Читает файлы (и скриншоты) с диска и строит пошаговый план через модель Планировщика (250K TPM)."""
+    """Читает файлы (и скриншоты) с диска и строит пошаговый план. При 503/504 переключается на резервные модели."""
     cfg = get_models_config()
-    planner_model = to_api_model(cfg["router_model"])
-    if per_request_key:
-        key_idx = key_pool.pick_key_for_request(model=planner_model, avoid_index=assigned_key)
-    elif assigned_key is not None and key_pool.is_usable(assigned_key, model=planner_model):
-        key_idx = assigned_key
-    else:
-        key_idx = key_pool.get_best_key(model=planner_model)
+    primary_model = to_api_model(cfg["router_model"])
+    model_chain = [primary_model]
+    for fb in PLANNER_FALLBACK_MODELS:
+        fb_api = to_api_model(fb)
+        if fb_api not in model_chain:
+            model_chain.append(fb_api)
 
     selected_norm = {
         re.sub(r"^(\./)+", "", f.strip().replace("\\", "/")).lstrip("/")
@@ -894,24 +923,23 @@ async def run_planner(
         parts.append(f"# Задача:\n{task_prompt}")
         return "\n\n".join(parts)
 
-    is_25 = "2.5" in planner_model
-    thinking_cfg = types.ThinkingConfig(thinking_budget=1024) if is_25 else types.ThinkingConfig(thinking_level="low")
-    afc_cfg = types.AutomaticFunctionCallingConfig(disable=True) if hasattr(types, "AutomaticFunctionCallingConfig") else None
-    cfg_kwargs = {
-        "system_instruction": PLANNER_SYSTEM_INSTRUCTION,
-        "max_output_tokens": 8192,
-        "response_mime_type": "application/json",
-        "thinking_config": thinking_cfg,
-    }
-    if afc_cfg is not None:
-        cfg_kwargs["automatic_function_calling"] = afc_cfg
-    gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+    def _make_gen_cfg(model_name: str) -> types.GenerateContentConfig:
+        is_25 = "2.5" in model_name
+        thinking_cfg = types.ThinkingConfig(thinking_budget=1024) if is_25 else types.ThinkingConfig(thinking_level="low")
+        afc_cfg = types.AutomaticFunctionCallingConfig(disable=True) if hasattr(types, "AutomaticFunctionCallingConfig") else None
+        cfg_kwargs = {
+            "system_instruction": PLANNER_SYSTEM_INSTRUCTION,
+            "max_output_tokens": 8192,
+            "response_mime_type": "application/json",
+            "thinking_config": thinking_cfg,
+        }
+        if afc_cfg is not None:
+            cfg_kwargs["automatic_function_calling"] = afc_cfg
+        return types.GenerateContentConfig(**cfg_kwargs)
 
-    if status_callback:
-        short_m = planner_model.replace("models/", "")
-        await status_callback({"status": f"Планировщик ({short_m}) изучает файлы..."})
-
-    attempts = PLANNER_ATTEMPTS
+    attempts = max(PLANNER_ATTEMPTS, len(model_chain))
+    model_pos = 0
+    key_idx = assigned_key
     last_err = None
     last_empty = None
     last_raw_text = ""
@@ -920,10 +948,21 @@ async def run_planner(
     have_names = {os.path.basename(p) for p in have_paths}
 
     for attempt in range(attempts):
-        if attempt > 0:
-            key_idx = key_pool.pick_key_for_request(model=planner_model, avoid_index=key_idx)
+        attempt_model = model_chain[min(model_pos, len(model_chain) - 1)]
 
-        shrink = attempt > 0 and not isinstance(last_err, EmptyPlanError)
+        if attempt == 0 and not per_request_key and assigned_key is not None and key_pool.is_usable(assigned_key, model=attempt_model):
+            key_idx = assigned_key
+        else:
+            key_idx = key_pool.pick_key_for_request(model=attempt_model, avoid_index=key_idx)
+
+        if status_callback:
+            short_m = attempt_model.replace("models/", "")
+            if attempt == 0:
+                await status_callback({"status": f"Планировщик ({short_m}) изучает файлы..."})
+            else:
+                await status_callback({"status": f"Планировщик ({short_m}, попытка {attempt + 1}/{attempts})..."})
+
+        shrink = attempt > 0 and isinstance(last_err, (asyncio.TimeoutError, TimeoutError))
         files_budget = PLANNER_FILES_CHAR_BUDGET if not shrink else PLANNER_RETRY_CHAR_BUDGET
         file_blocks, image_parts = _build_planner_messages(files_budget, shrink_images=shrink)
         planner_input = _render_planner_input(file_blocks)
@@ -935,9 +974,10 @@ async def run_planner(
                 "Либо составь steps с точными инструкциями, либо напиши содержательный summary."
             )
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=planner_input), *image_parts])]
+        gen_cfg = _make_gen_cfg(attempt_model)
 
         logger.info(
-            f"🧠 [PLANNER {planner_model}] попытка {attempt + 1}/{attempts} | Ключ #{key_idx} | "
+            f"🧠 [PLANNER {attempt_model}] попытка {attempt + 1}/{attempts} | Ключ #{key_idx} | "
             f"файлов={len(file_blocks)} | картинок={len(image_parts)} | символов входа={len(planner_input)}"
         )
 
@@ -946,18 +986,18 @@ async def run_planner(
             resp = await run_generate_content_in_thread(
                 client,
                 timeout_sec=PLANNER_WAIT_TIMEOUT_SEC,
-                model=planner_model,
+                model=attempt_model,
                 contents=contents,
                 config=gen_cfg,
             )
-            key_pool.mark_success(key_idx, model=planner_model)
+            key_pool.mark_success(key_idx, model=attempt_model)
 
             um = getattr(resp, "usage_metadata", None)
             u_in = int(getattr(um, "prompt_token_count", 0) or 0) if um else 0
             u_cac = int(getattr(um, "cached_content_token_count", 0) or 0) if um else 0
             u_out = int(getattr(um, "candidates_token_count", 0) or 0) if um else 0
             u_tot = int(getattr(um, "total_token_count", 0) or 0) if um else 0
-            logger.info(f"📊 [PLANNER TOKENS] {planner_model} | in={u_in} cached={u_cac} out={u_out} total={u_tot}")
+            logger.info(f"📊 [PLANNER TOKENS] {attempt_model} | in={u_in} cached={u_cac} out={u_out} total={u_tot}")
 
             raw_json = (getattr(resp, "text", None) or "").strip()
             last_raw_text = raw_json
@@ -1020,21 +1060,39 @@ async def run_planner(
         except Exception as e:
             last_err = e
             transient = is_transient_error(e)
+            model_missing = _is_model_unavailable_error(e)
             empty_plan = isinstance(e, EmptyPlanError)
+            key_kind = classify_key_error(e)
             if empty_plan:
                 last_empty = e
 
             hopeless = empty_plan and getattr(e, "reason", "") == "asked_present_files" and attempt >= 1
 
-            if (transient or empty_plan) and not hopeless and attempt < attempts - 1:
-                delay = PLANNER_RETRY_DELAYS[attempt] if attempt < len(PLANNER_RETRY_DELAYS) else 8.0
-                reason = "пустой план" if empty_plan else "временная ошибка бэкенда"
-                logger.warning(
-                    f"⚠️ [PLANNER RETRY {attempt + 1}/{attempts}] {reason} "
-                    f"({type(e).__name__}: {str(e)[:160]}) — повтор на другом ключе через {delay:.0f}с..."
-                )
-                if status_callback:
-                    await status_callback({"status": f"Планировщик не справился ({reason}), повтор через {delay:.0f}с..."})
+            can_switch_model = (transient or model_missing or key_kind == "rate_limit") and (model_pos + 1 < len(model_chain))
+            if key_kind == "rate_limit":
+                key_pool.register_key_error(key_idx, model=attempt_model, exc=e)
+
+            if (transient or empty_plan or model_missing or key_kind == "rate_limit") and not hopeless and attempt < attempts - 1:
+                if can_switch_model:
+                    model_pos += 1
+                    next_m = model_chain[model_pos].replace("models/", "")
+                    delay = 0.5 if model_missing else 1.5
+                    reason = "модель недоступна" if model_missing else ("лимит модели" if key_kind == "rate_limit" else "перегрузка модели")
+                    logger.warning(
+                        f"⚠️ [PLANNER FALLBACK {attempt + 1}/{attempts}] {attempt_model}: {reason} "
+                        f"({type(e).__name__}: {str(e)[:140]}) → переключаюсь на {next_m} через {delay:.1f}с"
+                    )
+                    if status_callback:
+                        await status_callback({"status": f"{attempt_model.replace('models/', '')} перегружена, переключаюсь на {next_m}..."})
+                else:
+                    delay = PLANNER_RETRY_DELAYS[attempt] if attempt < len(PLANNER_RETRY_DELAYS) else 3.0
+                    reason = "пустой план" if empty_plan else "временная ошибка бэкенда"
+                    logger.warning(
+                        f"⚠️ [PLANNER RETRY {attempt + 1}/{attempts}] {reason} "
+                        f"({type(e).__name__}: {str(e)[:160]}) — повтор на другом ключе через {delay:.1f}с..."
+                    )
+                    if status_callback:
+                        await status_callback({"status": f"Планировщик не справился ({reason}), повтор через {delay:.1f}с..."})
                 await asyncio.sleep(delay)
                 continue
 
@@ -1045,9 +1103,9 @@ async def run_planner(
                 )
                 raise
 
-            logger.warning(f"⚠️ [PLANNER ERROR] {e}")
-            if not transient and classify_key_error(e):
-                key_pool.register_key_error(key_idx, model=planner_model, exc=e)
+            logger.warning(f"⚠️ [PLANNER ERROR] {attempt_model}: {e}")
+            if not transient and not model_missing and key_kind:
+                key_pool.register_key_error(key_idx, model=attempt_model, exc=e)
             raise
 
     if isinstance(last_err, EmptyPlanError) and not isinstance(last_err, PlannerFailedError):

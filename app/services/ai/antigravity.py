@@ -16,7 +16,7 @@ from .key_pool import (
     run_in_ai_executor,
 )
 from .prompts import AGENT_SYSTEM_INSTRUCTION
-from .router import format_stateless_prompt_parts
+from .router import _resolve_disk_path, format_stateless_prompt_parts
 from .model_config import get_models_config, normalize_model_name
 
 logger = logging.getLogger("AI_Service")
@@ -27,27 +27,33 @@ STREAM_MAX_ERRORS = max(1, int(os.environ.get("AG_STREAM_MAX_ERRORS", 4)))
 STREAM_RECONNECT_BASE_DELAY = 2.0
 SYS_DIRS = {".", "..", "usr", "bin", "lib", "lib64", "lib32", "libx32", "sbin", "proc", "sys", "dev", "etc", "var", "boot", "run", "srv", "snap", "media", "mnt"}
 
-
-class BudgetExhaustedError(RuntimeError):
-    """Остановка по потолку max_total_tokens."""
-
-
-# ВАЖНО:
-# 1) В `agent_config.max_total_tokens` Google НЕ считает кэшированные токены и проверяет лимит
-#    только между шагами (реально может превысить на 1 полный шаг).
-# 2) В квоту 100K TPM кэшированные токены СЧИТАЮТСЯ 1:1.
-# Поэтому:
-#   AG_MAX_TOTAL_TOKENS  = 50_000 (передаётся в Google как потолок некэшированных токенов)
-#   AG_HARD_TOKEN_LIMIT  = 70_000 (наш жёсткий потолок суммарных токенов С КЭШЕМ — запас ~30K на шаг до отмены)
-#   AG_MAX_START_TOKENS  = 22_000 (потолок стартового промпта с учётом ~7K скрытого промпта Google)
+# Лимиты безопасности Antigravity (100K TPM на ключ с учётом кэша!)
 AG_MAX_TOTAL_TOKENS = max(1, int(os.environ.get("AG_MAX_TOTAL_TOKENS", 50_000) or 50_000))
 AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 70_000) or 70_000))
 AG_HIDDEN_PROMPT_TOKENS = max(0, int(os.environ.get("AG_HIDDEN_PROMPT_TOKENS", 7_000) or 7_000))
 AG_MAX_START_TOKENS = max(1, int(os.environ.get("AG_MAX_START_TOKENS", 22_000) or 22_000))
 
+# Пороги для предзагрузки мелких текстовых файлов сразу в старт (экономия целого витка на curl+sed)
+AG_EMBED_SINGLE_MAX_BYTES = 12_000
+AG_EMBED_TOTAL_MAX_CHARS = 14_000
+_NON_TEXT_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
+    ".docx", ".xlsx", ".pptx", ".pdf", ".stl", ".obj", ".fbx", ".glb",
+    ".zip", ".tar", ".gz", ".7z", ".rar",
+    ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".ogg",
+    ".exe", ".dll", ".so", ".bin", ".woff", ".woff2", ".ttf",
+}
+_EMPTY_READY_CODE_RE = re.compile(
+    r"\n*ГОТОВЫЙ КОД ДЛЯ ПРАВКИ[^\n]*:\s*```[^\n]*\n\s*```\s*",
+    re.IGNORECASE,
+)
+
+
+class BudgetExhaustedError(RuntimeError):
+    """Остановка по потолку max_total_tokens."""
+
 
 def _usage_tokens(usage) -> int:
-    """Сколько токенов пришлось на один отчёт usage (вход вместе с кэшем + выход)."""
     if usage is None:
         return 0
 
@@ -64,13 +70,6 @@ def _usage_tokens(usage) -> int:
 
 
 class TokenBudget:
-    """
-    Жёсткий лимит токенов на один запуск Antigravity (включая кэш).
-
-    Запуск отменяется, когда сумма уже достигла порога или когда следующий шаг
-    гарантированно выведет сумму за лимит.
-    """
-
     def __init__(self, limit: int):
         self.limit = max(1, int(limit))
         self.cumulative = 0
@@ -95,6 +94,80 @@ class TokenBudget:
 
 def _approx_tokens(text: str) -> int:
     return max(0, (len(text or "") + 2) // 3)
+
+
+def _clean_empty_ready_code_block(prompt_text: str) -> str:
+    return _EMPTY_READY_CODE_RE.sub("\n", prompt_text or "").strip()
+
+
+def _build_embedded_target_files(
+    file_manifest: list | None,
+    selected_files: list | None,
+) -> tuple[str, bool]:
+    """
+    Для мелких текстовых файлов сразу вкладывает их пронумерованное содержимое в старт.
+    Тогда Antigravity видит реальные поля/код и не тратит отдельный виток на `sed -n`.
+    Возвращает (блок_текста, все_ли_целевые_файлы_вложены).
+    """
+    if not file_manifest:
+        return "", False
+
+    selected_norm = {
+        re.sub(r"^(\./)+", "", f.strip().replace("\\", "/")).lstrip("/")
+        for f in (selected_files or [])
+        if f and f.strip()
+    }
+    if not selected_norm:
+        return "", False
+
+    priority = [f for f in file_manifest if f.get("path") in selected_norm]
+    siblings = [f for f in file_manifest if f.get("path") not in selected_norm]
+    ordered = priority + siblings[:2]
+
+    blocks: list[str] = []
+    embedded_paths: set[str] = set()
+    used_chars = 0
+
+    for f in ordered:
+        rel_path = f.get("path") or ""
+        ext = os.path.splitext(rel_path)[1].lower()
+        if ext in _NON_TEXT_EXTS:
+            continue
+        is_target = rel_path in selected_norm
+        max_bytes = AG_EMBED_SINGLE_MAX_BYTES if is_target else 5_000
+        if int(f.get("size", 0) or 0) > max_bytes:
+            continue
+
+        disk_p = _resolve_disk_path(f)
+        if not disk_p:
+            continue
+        try:
+            with open(disk_p, "rb") as fh:
+                raw = fh.read()
+            if len(raw) > max_bytes or b"\x00" in raw[:4096]:
+                continue
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
+        except Exception:
+            continue
+
+        tag = " [ЦЕЛЕВОЙ ФАЙЛ]" if is_target else " [КОНТЕКСТ ПРОЕКТА]"
+        block = f"=== {rel_path}{tag} ===\n{numbered}"
+        if used_chars + len(block) > AG_EMBED_TOTAL_MAX_CHARS:
+            continue
+        blocks.append(block)
+        embedded_paths.add(rel_path)
+        used_chars += len(block)
+
+    if not blocks:
+        return "", False
+
+    all_selected_embedded = all(p in embedded_paths for p in selected_norm)
+    header = (
+        "# Содержимое файлов (уже прочитано — НЕ трать ход на `sed`/`cat`, "
+        "сразу скачивай `curl -o`, правь Python-ом и прогоняй проверку):"
+    )
+    return header + "\n\n" + "\n\n".join(blocks), all_selected_embedded
 
 
 def _describe_step(step) -> str:
@@ -473,9 +546,11 @@ async def run_antigravity_agent(
 
     ag_model = normalize_model_name(get_models_config()["antigravity_model"])
 
-    effective_prompt = prompt_text
-    if line_ranges and line_ranges.strip():
-        effective_prompt = f"{prompt_text}\n\nСТРОКИ ДЛЯ ЧТЕНИЯ (используй sed -n, не выводи весь файл): {line_ranges.strip()}"
+    effective_prompt = _clean_empty_ready_code_block(prompt_text)
+    embedded_block, all_targets_embedded = _build_embedded_target_files(file_manifest, selected_files)
+
+    if line_ranges and line_ranges.strip() and not all_targets_embedded:
+        effective_prompt = f"{effective_prompt}\n\nСТРОКИ ДЛЯ ЧТЕНИЯ (используй sed -n, не выводи весь файл): {line_ranges.strip()}"
 
     parts = format_stateless_prompt_parts(
         prompt_text=effective_prompt,
@@ -483,18 +558,19 @@ async def run_antigravity_agent(
         project_tree=project_tree,
         file_manifest=file_manifest,
         selected_files=selected_files,
+        embedded_files_block=embedded_block,
     )
     full_input = parts["full_text"]
 
     sys_tok = _approx_tokens(AGENT_SYSTEM_INSTRUCTION)
     tree_tok = _approx_tokens(parts["tree"])
     man_tok = _approx_tokens(parts["manifest"])
+    files_tok = _approx_tokens(parts["files"])
     hist_tok = _approx_tokens(parts["history"])
     task_tok = _approx_tokens(parts["task"])
-    est_visible = max(500, sys_tok + tree_tok + man_tok + hist_tok + task_tok)
+    est_visible = max(500, sys_tok + tree_tok + man_tok + files_tok + hist_tok + task_tok)
     est_tokens = est_visible + AG_HIDDEN_PROMPT_TOKENS
 
-    # Не даём вызывающему коду поднять Google-лимит выше безопасного AG_HARD_TOKEN_LIMIT
     safe_api_max_tokens = max(1, min(int(max_total_tokens or AG_MAX_TOTAL_TOKENS), AG_HARD_TOKEN_LIMIT))
     hard_limit = AG_HARD_TOKEN_LIMIT
     start_limit = min(hard_limit, AG_MAX_START_TOKENS)
@@ -505,6 +581,7 @@ async def run_antigravity_agent(
         f"   ├─ system_instruction: {len(AGENT_SYSTEM_INSTRUCTION)} симв. (~{sys_tok} ток.)\n"
         f"   ├─ дерево проекта:     {len(parts['tree'])} симв. (~{tree_tok} ток.)\n"
         f"   ├─ список curl:        {len(parts['manifest'])} симв. (~{man_tok} ток.)\n"
+        f"   ├─ вложено файлов:     {len(parts['files'])} симв. (~{files_tok} ток.)\n"
         f"   ├─ история:            {len(parts['history'])} симв. (~{hist_tok} ток.)\n"
         f"   ├─ запрос:             {len(parts['task'])} симв. (~{task_tok} ток.)\n"
         f"   ├─ скрытый промпт API: ~{AG_HIDDEN_PROMPT_TOKENS} ток.\n"
@@ -535,7 +612,6 @@ async def run_antigravity_agent(
     ag_cooldown_applied = False
 
     try:
-        # Бронируем ключ ДО запуска, чтобы параллельный запрос/другой процесс не взял его в том же окне
         key_pool.reserve_ag_key(assigned_key, cooldown=max(AG_INTERACTION_TIMEOUT_SEC + 30.0, AG_KEY_COOLDOWN))
         reserved = True
 
@@ -603,7 +679,6 @@ async def run_antigravity_agent(
                 "⚠️ [AG HARD LIMIT] API не сообщил расход токенов — жёсткий лимит проверить не удалось."
             )
 
-        # Ставим минутный кулдаун сразу по окончании интеракции (до скачивания файлов)
         key_pool.mark_ag_used(assigned_key)
         ag_cooldown_applied = True
 
@@ -780,8 +855,6 @@ async def run_antigravity_agent(
         key_errored = bool(key_pool.register_key_error(assigned_key, model=model_tag, exc=e))
         raise
     finally:
-        # Гарантированно снимаем длинную бронь и уводим ключ в минутный кулдаун (60с),
-        # даже если сработал таймаут, отмена или BudgetExhaustedError внутри песочницы.
         if reserved and not ag_cooldown_applied and not key_errored:
             key_pool.mark_ag_used(assigned_key)
 
