@@ -20,7 +20,7 @@ active_antigravity_tasks = {}
 
 
 async def get_least_used_key_index(cursor=None):
-    return ai_instance.key_pool.get_best_key(model="antigravity")
+    return ai_instance.antigravity_key_pool.get_best_key(model="antigravity")
 
 
 async def send_antigravity_event(user_token, fallback_ws, payload):
