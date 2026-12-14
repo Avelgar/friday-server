@@ -2,6 +2,7 @@
 import os
 import re
 import time
+import hashlib
 import asyncio
 import logging
 import threading
@@ -33,7 +34,6 @@ AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 70_000) o
 AG_HIDDEN_PROMPT_TOKENS = max(0, int(os.environ.get("AG_HIDDEN_PROMPT_TOKENS", 7_000) or 7_000))
 AG_MAX_START_TOKENS = max(1, int(os.environ.get("AG_MAX_START_TOKENS", 22_000) or 22_000))
 
-# Пороги для предзагрузки мелких текстовых файлов сразу в старт (экономия целого витка на curl+sed)
 AG_EMBED_SINGLE_MAX_BYTES = 12_000
 AG_EMBED_TOTAL_MAX_CHARS = 14_000
 _NON_TEXT_EXTS = {
@@ -100,15 +100,25 @@ def _clean_empty_ready_code_block(prompt_text: str) -> str:
     return _EMPTY_READY_CODE_RE.sub("\n", prompt_text or "").strip()
 
 
+def _local_manifest_sha256(file_manifest: list | None, rel_path: str) -> str | None:
+    norm_target = re.sub(r"^(\./)+", "", str(rel_path or "").strip().replace("\\", "/")).lstrip("/")
+    for f in (file_manifest or []):
+        p = re.sub(r"^(\./)+", "", str(f.get("path") or "").strip().replace("\\", "/")).lstrip("/")
+        if p == norm_target:
+            dp = _resolve_disk_path(f)
+            if dp and os.path.isfile(dp):
+                try:
+                    with open(dp, "rb") as fh:
+                        return hashlib.sha256(fh.read()).hexdigest()
+                except Exception:
+                    return None
+    return None
+
+
 def _build_embedded_target_files(
     file_manifest: list | None,
     selected_files: list | None,
 ) -> tuple[str, bool]:
-    """
-    Для мелких текстовых файлов сразу вкладывает их пронумерованное содержимое в старт.
-    Тогда Antigravity видит реальные поля/код и не тратит отдельный виток на `sed -n`.
-    Возвращает (блок_текста, все_ли_целевые_файлы_вложены).
-    """
     if not file_manifest:
         return "", False
 
@@ -260,7 +270,7 @@ async def _observe_interaction(
     status_callback=None,
     timeout_sec: float = 300.0,
     budget: TokenBudget | None = None,
-) -> tuple[object, str]:
+) -> tuple[object, object, str]:
     loop = asyncio.get_running_loop()
     start_ts = time.monotonic()
     deadline = start_ts + timeout_sec
@@ -317,7 +327,7 @@ async def _observe_interaction(
                             f"лимит {budget.limit}"
                         )
                         await _cancel_interaction_safe(api_keys, assigned_key, interaction_id)
-                        return interaction, "".join(streamed_text_parts)
+                        return interaction, None, "".join(streamed_text_parts)
 
                 status_raw = str(getattr(interaction, "status", "")).lower().strip()
                 elapsed = time.monotonic() - start_ts
@@ -326,7 +336,7 @@ async def _observe_interaction(
                 if status_callback:
                     await status_callback({"status": f"Агент работает ({elapsed:.0f}с)..."})
                 if status_raw in ("completed", "incomplete", "failed", "cancelled") or any(k in status_raw for k in ("complete", "fail", "cancel")):
-                    return interaction, "".join(streamed_text_parts)
+                    return interaction, None, "".join(streamed_text_parts)
 
         event_queue: asyncio.Queue = asyncio.Queue()
         stop_event = threading.Event()
@@ -506,6 +516,16 @@ async def _observe_interaction(
         try:
             check_client = create_genai_client(api_keys, assigned_key, timeout=30000)
             checked = await asyncio.wait_for(run_in_ai_executor(check_client.interactions.get, id=interaction_id), timeout=25.0)
+            # Если сразу в момент terminal event API вернул пустой snapshot — ждём 1.5с и дочитываем
+            if got_terminal_event and checked is not None:
+                c_steps = getattr(checked, "steps", None) or []
+                c_txt = _extract_text_any(checked, streamed_fallback="".join(streamed_text_parts))
+                if not c_steps and not c_txt.strip() and not (budget and budget.exceeded):
+                    await asyncio.sleep(1.5)
+                    checked = await asyncio.wait_for(
+                        run_in_ai_executor(check_client.interactions.get, id=interaction_id),
+                        timeout=25.0,
+                    )
         except Exception as ge:
             logger.warning(f"⚠️ [GET FINAL INTERACTION ERR] {ge}")
 
@@ -513,10 +533,10 @@ async def _observe_interaction(
         if final_obj is not None:
             st_raw = str(getattr(final_obj, "status", "")).lower().strip()
             if got_terminal_event or st_raw in ("completed", "incomplete", "failed", "cancelled") or any(k in st_raw for k in ("complete", "fail", "cancel")):
-                return final_obj, "".join(streamed_text_parts)
+                return final_obj, event_interaction, "".join(streamed_text_parts)
 
         if budget is not None and budget.exceeded:
-            return final_obj, "".join(streamed_text_parts)
+            return final_obj, event_interaction, "".join(streamed_text_parts)
 
         await asyncio.sleep(1.5)
 
@@ -647,7 +667,7 @@ async def run_antigravity_agent(
         if status_callback:
             await status_callback({"status": f"Агент запущен ({ag_model})...", "interaction_id": new_interaction_id})
 
-        interaction, streamed_text = await _observe_interaction(
+        interaction, event_interaction, streamed_text = await _observe_interaction(
             api_keys=api_keys,
             assigned_key=assigned_key,
             interaction_id=new_interaction_id,
@@ -657,8 +677,12 @@ async def run_antigravity_agent(
             budget=budget,
         )
 
-        status_raw = str(getattr(interaction, "status", "")).lower().strip()
+        status_raw = str(getattr(interaction, "status", "") or getattr(event_interaction, "status", "")).lower().strip()
         usage = extract_usage_tokens(interaction)
+        if usage["total"] == 0 and event_interaction is not None:
+            ev_usage = extract_usage_tokens(event_interaction)
+            if ev_usage["total"] > 0:
+                usage = ev_usage
         new_in = max(0, usage["input"] - usage["cached"])
 
         logger.info(
@@ -667,7 +691,7 @@ async def run_antigravity_agent(
             f"вышло(out)={usage['output']} | всего(total)={usage['total']}"
         )
 
-        budget.update(getattr(interaction, "usage", None), None)
+        budget.update(getattr(interaction, "usage", None) or getattr(event_interaction, "usage", None), None)
         if not budget.exceeded and budget.cumulative > budget.limit:
             budget.exceeded = True
             logger.error(
@@ -691,60 +715,96 @@ async def run_antigravity_agent(
             raise RuntimeError("Google прервал выполнение задачи в песочнице (status=cancelled).")
 
         if "fail" in status_raw:
-            err_obj = str(getattr(interaction, "error", "Unknown error"))
+            err_obj = str(getattr(interaction, "error", None) or getattr(event_interaction, "error", "Unknown error"))
             raise Exception(f"Задача Antigravity завершилась ошибкой: {err_obj}")
 
         raw_text = _extract_text_any(interaction, streamed_fallback=streamed_text)
+        if not raw_text.strip() and event_interaction is not None:
+            raw_text = _extract_text_any(event_interaction, streamed_fallback=streamed_text)
+
+        if not raw_text.strip() or usage["total"] == 0:
+            steps_cnt = len(getattr(interaction, "steps", None) or [])
+            outs_cnt = len(getattr(interaction, "outputs", None) or [])
+            logger.warning(
+                f"🔍 [AG DIAGNOSTIC] status={status_raw} | steps={steps_cnt} | outputs={outs_cnt} | "
+                f"raw_text_len={len(raw_text)} | streamed_len={len(streamed_text)} | "
+                f"repr={repr(interaction)[:600]}"
+            )
+
         output_text, sync_matches = _extract_and_normalize_sync_tags(raw_text)
 
-        if ("incomplete" in status_raw or budget.exceeded) and not sync_matches and env_id and selected_files:
+        async def _try_download_from_env(path_to_get: str):
+            for retry in range(2):
+                try:
+                    dl_client = create_genai_client(api_keys, assigned_key, timeout=60000, with_retry_opt=False)
+                    file_data = await asyncio.wait_for(
+                        run_in_ai_executor(dl_client.environments.files.download, environment=env_id, path=path_to_get),
+                        timeout=60.0
+                    )
+                    content = file_data.read() if hasattr(file_data, "read") else file_data
+                    if hasattr(content, "content"):
+                        content = content.content
+                    return content
+                except Exception as dl_err:
+                    err_txt = str(dl_err).lower()
+                    if "404" in err_txt or "not_found" in err_txt or "not found" in err_txt:
+                        return None
+                    logger.warning(f"⚠️ [SYNC RETRY {retry+1}/2] '{path_to_get}': {type(dl_err).__name__}: {dl_err}")
+                    await asyncio.sleep(1.5)
+            return None
+
+        file_urls = {}
+
+        # Если агент забыл написать [SYNC: ...] или вернул пустой ответ (даже при status=completed),
+        # проверяем env_id: если целевой файл лежит там и его sha256 отличается от старого — спасаем его!
+        if not sync_matches and env_id and selected_files:
             try:
                 env_files = await list_environment_files(api_keys, env_id, key_index=assigned_key)
+                logger.info(f"🔍 [ENV AUTO-CHECK] Найдено файлов в песочнице: {[ef.get('path') for ef in env_files]}")
                 selected_norm = {
                     re.sub(r"^(\./)+", "", f.strip().replace("\\", "/")).lstrip("/")
                     for f in selected_files if f and f.strip()
                 }
                 selected_names = {os.path.basename(s) for s in selected_norm}
-                auto_sync = []
+                save_dir = os.path.abspath(os.path.join('/opt/friday/storage/uploads', os.path.basename(chat_uid or 'common')))
+                os.makedirs(save_dir, exist_ok=True)
+
                 for ef in env_files:
-                    ep = re.sub(r"^(\./)+", "", str(ef.get("path") or "").lstrip("/"))
+                    raw_ep = str(ef.get("path") or "")
+                    ep = re.sub(r"^(\./)+", "", raw_ep.lstrip("/"))
                     if ep.startswith("workspace/"):
                         ep = ep[len("workspace/"):]
                     if ep in selected_norm or os.path.basename(ep) in selected_names:
-                        if ep not in auto_sync:
-                            auto_sync.append(ep)
-                if auto_sync:
-                    sync_matches = auto_sync
-                    output_text = (output_text.rstrip() + "\n\n" + "\n".join(f"[SYNC: {p}]" for p in auto_sync)).strip()
+                        content = await _try_download_from_env(raw_ep)
+                        if content is None:
+                            continue
+                        new_hash = hashlib.sha256(content).hexdigest()
+                        old_hash = _local_manifest_sha256(file_manifest, ep)
+                        if old_hash is not None and new_hash == old_hash:
+                            logger.info(f"ℹ️ [ENV AUTO-CHECK] '{ep}' в песочнице не изменился (sha256 совпал), пропускаю.")
+                            continue
+                        clean_path = _sanitize_sync_path(ep)
+                        if not clean_path:
+                            continue
+                        local_server_path = os.path.abspath(os.path.join(save_dir, clean_path))
+                        if not local_server_path.startswith(save_dir + os.sep):
+                            continue
+                        os.makedirs(os.path.dirname(local_server_path), exist_ok=True)
+                        with open(local_server_path, 'wb') as sf:
+                            sf.write(content)
+                        file_url = f"https://friday-assistant.ru/uploads/{os.path.basename(chat_uid or 'common')}/{urllib.parse.quote(clean_path)}?v={int(time.time())}"
+                        file_urls[clean_path] = file_url
+                        sync_matches.append(clean_path)
+                        output_text = (output_text.rstrip() + f"\n[SYNC: {clean_path}]").strip()
+                        logger.info(f"🛟 [ENV AUTO-SYNC] Восстановлен изменённый файл '{clean_path}' ({len(content)} Б)")
             except Exception as auto_e:
-                logger.warning(f"⚠️ [INCOMPLETE AUTO-SYNC ERR] {auto_e}")
+                logger.warning(f"⚠️ [ENV AUTO-SYNC ERR] {auto_e}")
 
-        file_urls = {}
-        if sync_matches and env_id:
+        elif sync_matches and env_id:
             logger.info(f"📦 [SYNC LIST] Запрошена синхронизация: {sync_matches}")
             save_dir = os.path.abspath(os.path.join('/opt/friday/storage/uploads', os.path.basename(chat_uid or 'common')))
             os.makedirs(save_dir, exist_ok=True)
             env_client = create_genai_client(api_keys, assigned_key, timeout=180000)
-
-            async def try_download_path(path_to_get: str):
-                for retry in range(2):
-                    try:
-                        dl_client = create_genai_client(api_keys, assigned_key, timeout=60000, with_retry_opt=False)
-                        file_data = await asyncio.wait_for(
-                            run_in_ai_executor(dl_client.environments.files.download, environment=env_id, path=path_to_get),
-                            timeout=60.0
-                        )
-                        content = file_data.read() if hasattr(file_data, "read") else file_data
-                        if hasattr(content, "content"):
-                            content = content.content
-                        return content
-                    except Exception as dl_err:
-                        err_txt = str(dl_err).lower()
-                        if "404" in err_txt or "not_found" in err_txt or "not found" in err_txt:
-                            return None
-                        logger.warning(f"⚠️ [SYNC RETRY {retry+1}/2] '{path_to_get}': {type(dl_err).__name__}: {dl_err}")
-                        await asyncio.sleep(1.5)
-                return None
 
             real_paths_in_env = None
             for sync_path in sync_matches:
@@ -760,7 +820,7 @@ async def run_antigravity_agent(
                 download_success = False
 
                 for cp in [f"workspace/{clean_path}", clean_path]:
-                    content = await try_download_path(cp)
+                    content = await _try_download_from_env(cp)
                     if content is not None:
                         os.makedirs(os.path.dirname(local_server_path), exist_ok=True)
                         with open(local_server_path, 'wb') as sf:
@@ -804,7 +864,7 @@ async def run_antigravity_agent(
                 for rp in real_paths_in_env:
                     norm_rp = rp.lstrip("/")
                     if norm_rp == clean_path or norm_rp.endswith("/" + clean_path) or os.path.basename(norm_rp) == fname:
-                        content = await try_download_path(rp)
+                        content = await _try_download_from_env(rp)
                         if content is not None:
                             os.makedirs(os.path.dirname(local_server_path), exist_ok=True)
                             with open(local_server_path, 'wb') as sf:
@@ -831,6 +891,12 @@ async def run_antigravity_agent(
                 raise BudgetExhaustedError(
                     f"Агент упёрся в лимит {safe_api_max_tokens} некэшированных токенов до выдачи ответа."
                 )
+        elif not output_text.strip() and not file_urls:
+            raise RuntimeError(
+                f"Песочница Antigravity ({ag_model}) завершилась со статусом '{status_raw}', "
+                f"но вернула пустой ответ и не изменила ни одного файла (tokens={usage['total']}). "
+                f"Попробуйте другую модель для antigravity_model в /admin/models (например, gemini-3.6-flash)."
+            )
 
         return {
             "text": output_text,

@@ -428,7 +428,16 @@ async def handle_antigravity_task(websocket, data):
                     step_urls = step_res.get("file_urls") or {}
                     all_file_urls.update(step_urls)
 
-                    clean_step_txt = re.sub(r"\[SYNC:\s*[^\]]+\]", "", step_res.get("text") or "", flags=re.IGNORECASE).strip()
+                    raw_step_txt = step_res.get("text") or ""
+                    clean_step_txt = re.sub(r"\[SYNC:\s*[^\]]+\]", "", raw_step_txt, flags=re.IGNORECASE).strip()
+                    has_delete_tag = "[DELETE:" in raw_step_txt.upper()
+
+                    if st_file and not step_urls and not has_delete_tag:
+                        raise RuntimeError(
+                            f"Шаг {idx}/{len(steps)} ({st_title}) не вернул изменённый файл `{st_file}`. "
+                            f"Ответ агента: {clean_step_txt[:300] or '(пустой ответ)'}"
+                        )
+
                     step_reports.append(f"✅ **Шаг {idx}/{len(steps)} ({st_title}):** {clean_step_txt or 'готово'}")
 
                 if stopped_early:
