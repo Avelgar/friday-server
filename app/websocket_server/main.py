@@ -15,8 +15,10 @@ logger = logging.getLogger("WS_Server")
 
 async def main():
     logger.info("Запуск Friday WebSocket Server (RAM-режим сессий)...")
-    # До приёма соединений выясняем, какие ключи Gemini живы, а какие забанены.
-    await run_startup_key_check_async(ai_instance.api_keys, ai_instance.key_pool)
+    # Проверяем каждый независимый пул ключей до приёма соединений.
+    for pool_name, api_keys, key_pool in ai_instance.key_pools:
+        logger.info("🔑 [Key Check] Проверка пула %s", pool_name)
+        await run_startup_key_check_async(api_keys, key_pool)
     await start_ws_server()
 
 if __name__ == '__main__':

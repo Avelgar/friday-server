@@ -12,8 +12,10 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger("HTTP_Server")
 
 def run():
-    # До приёма запросов выясняем, какие ключи Gemini живы, а какие забанены.
-    run_startup_key_check(ai_instance.api_keys, ai_instance.key_pool)
+    # Проверяем каждый независимый пул ключей до приёма запросов.
+    for pool_name, api_keys, key_pool in ai_instance.key_pools:
+        logger.info("🔑 [Key Check] Проверка пула %s", pool_name)
+        run_startup_key_check(api_keys, key_pool)
     threading.Thread(target=clean_expired_tokens, daemon=True).start()
     server = ThreadingHTTPServer(('0.0.0.0', 25550), HTTPRequestHandler)
     logger.info("HTTPS сервер запущен на порту 25550 (Многопоточный, Рефакторинг)")

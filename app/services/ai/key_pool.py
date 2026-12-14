@@ -16,9 +16,12 @@ from google.genai import types
 logger = logging.getLogger("AI_Service")
 
 try:
-    from app.config.secrets import GEMINI_KEYS
+    from app.config.secrets import DIRECT_GEMINI_KEYS
 except ImportError:
-    GEMINI_KEYS = []
+    DIRECT_GEMINI_KEYS = []
+
+# Compatibility for callers that still import the original pool name.
+GEMINI_KEYS = DIRECT_GEMINI_KEYS
 
 try:
     from app.config.settings import PROXY_URL
@@ -71,7 +74,7 @@ def format_key_label(api_keys: list[str], index: int) -> str:
 def log_keys_loaded(keys: list[str]) -> None:
     """Пишет в лог номера всех ключей и их последние 4 символа при старте пула."""
     if not keys:
-        logger.error("🔑 [Key Pool] GEMINI_KEYS пуст — запросы к Gemini работать не будут.")
+        logger.error("🔑 [Key Pool] Пул API-ключей пуст — запросы этой роли к Gemini работать не будут.")
         return
     parts = [f"#{i} {mask_key(k)}" for i, k in enumerate(keys)]
     logger.info(f"🔑 [Key Pool] Загружено ключей: {len(keys)} | " + ", ".join(parts))
@@ -602,7 +605,7 @@ def build_http_options(timeout=60000, with_retry_opt: bool = True):
 def create_genai_client(api_keys: list[str], key_index: int = 0, timeout=180000, with_retry_opt: bool = True):
     """Единственная точка, где ключ «ставится» в клиент — здесь же он пишется в лог."""
     if not api_keys:
-        raise RuntimeError("GEMINI_KEYS пуст: не задан ни один API-ключ Gemini")
+        raise RuntimeError("Пул API-ключей пуст: задайте ключ в окружении для этой роли")
 
     try:
         idx = int(key_index)
@@ -651,7 +654,7 @@ async def run_generate_content_in_thread(client, timeout_sec: float = None, **ge
 def create_live_client(api_keys: list[str], key_index: int = 0):
     """Голос/ Live: по-прежнему ключ #0 по умолчанию, но теперь с логом ключа."""
     if not api_keys:
-        raise RuntimeError("GEMINI_KEYS пуст: не задан ни один API-ключ Gemini")
+        raise RuntimeError("Пул API-ключей пуст: задайте ключ в окружении для этой роли")
 
     idx = int(key_index) if isinstance(key_index, int) and 0 <= int(key_index) < len(api_keys) else 0
     logger.info(f"🎙️ [LIVE KEY BIND] {format_key_label(api_keys, idx)}")
