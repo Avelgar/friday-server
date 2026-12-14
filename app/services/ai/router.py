@@ -1116,6 +1116,6 @@ async def run_planner(
             str(last_err), raw_text=last_raw_text, out_tokens=last_out_tokens
         )
     raise last_err or last_empty
-
+#тест
 
 run_direct_hydrogen = run_direct
