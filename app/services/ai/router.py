@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from google.genai import types
 from .key_pool import (
     GeminiKeyPool,
+    classify_key_error,
     create_genai_client,
     is_transient_error,
     run_generate_content_in_thread,
@@ -23,15 +24,8 @@ logger = logging.getLogger("AI_Service")
 
 DIRECT_HISTORY_CHAR_BUDGET = 12000
 ANTIGRAVITY_HISTORY_CHAR_BUDGET = 5000
-# 70K символов хватало только на 2 больших JS-файла из 5: остальные молча
-# выпадали из промпта, планировщик просил их снова, а сервер отвечал «они уже
-# на сервере» и выкидывал запрос — получался пустой план. Gemini 3.6 спокойно
-# держит 200K символов (~85K токенов), поэтому отдаём проекту целиком.
 PLANNER_FILES_CHAR_BUDGET = 200_000
-# На повторных попытках (после 503/504) режем контекст: так запрос реально
-# успевает в дедлайн Google, а не просто повторяет ту же «тяжёлую» ошибку.
 PLANNER_RETRY_CHAR_BUDGET = 60_000
-# Таймауты планировщика: http-таймаут клиента и «жёсткий» asyncio-дедлайн (больше него).
 PLANNER_HTTP_TIMEOUT_MS = 120_000
 PLANNER_WAIT_TIMEOUT_SEC = 125.0
 PLANNER_ATTEMPTS = 3
@@ -39,12 +33,7 @@ PLANNER_RETRY_DELAYS = (3.0, 8.0)
 UPLOADS_DIR = "/opt/friday/storage/uploads"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 CALL_PREFIXES = ("[CALL_PLANNER", "[CALL_ANTIGRAVITY", "[ESCALATE_ANTIGRAVITY")
-# DECIDE_PREFIXES — теги, которые DIRECT разбирает сам, а не отправляет в чат
-# (иначе «Действие: cmd.exe /d /s /c chcp 65001 && curl …» уходит как команда IDE).
-# Теги, которые DIRECT обрабатывает сам и НЕ стримит в UI.
 DECIDE_PREFIXES = CALL_PREFIXES + ("[GET_FILES", "[GET_TREE", "[DELETE:")
-# Ответ, который начинается с команды терминала, тоже нельзя стримить: сервер
-# всё равно вырежет команду (у DIRECT нет терминала).
 CMD_PREFIXES = ("[RUN_COMMAND", "CMD.EXE", "POWERSHELL", "CHCP ", "```CMD", "```POWERSHELL")
 
 
@@ -297,8 +286,6 @@ def build_direct_contents(prompt_text: str, recent_history: list = None) -> list
 
 _SYNC_TAG_RE = re.compile(r"\[SYNC:\s*([^\]]+)\]", re.IGNORECASE)
 
-
-# Модель иногда открывает тег разговорным префиксом («Сейчас выполню: [CALL…»).
 _FILLER_PREFIX_RE = re.compile(
     r"^[^\[]{0,120}?[:\-—]\s*(?=\[(?:CALL_|ESCALATE_|GET_FILES|GET_TREE|SYNC:))",
     re.DOTALL,
@@ -306,7 +293,6 @@ _FILLER_PREFIX_RE = re.compile(
 
 
 def _norm_tag_start(text: str) -> str:
-    """Срезает «Сейчас сделаю:» перед тегом, чтобы стрим не считал это обычным ответом."""
     t = (text or "").lstrip()
     if t.startswith("["):
         return t
@@ -315,21 +301,10 @@ def _norm_tag_start(text: str) -> str:
 
 
 class EmptyPlanError(RuntimeError):
-    """
-    Планировщик вернул пустой план: steps=[], need_files=[], summary="".
-
-    Именно это раньше превращалось в ответ «Готово.» на любую задачу.
-    """
+    """Планировщик вернул пустой план: steps=[], need_files=[], summary=""."""
 
 
 class PlannerFailedError(EmptyPlanError):
-    """
-    Планировщик не дал план, и мы знаем, что именно он ответил.
-
-    Наследуется от EmptyPlanError: обработчику важно одно — плана нет.
-    raw_text/out_tokens нужны, чтобы показать пользователю реальную причину.
-    """
-
     def __init__(
         self,
         message: str,
@@ -345,8 +320,6 @@ class PlannerFailedError(EmptyPlanError):
         self.asked_files = list(asked_files or [])
 
 
-# Ответы-пустышки: если они попадают в историю, планировщик копирует их форму
-# и снова выдаёт пустой план («работа же уже сделана»).
 _FILLER_REPLY_RE = re.compile(
     r"^(?:готово|план отменён|отменено|ок|ok|принято|сделано|done)\.?$",
     re.IGNORECASE,
@@ -368,7 +341,6 @@ def is_empty_plan(plan) -> bool:
     return not need and not steps and not summary
 
 
-# Слова-пустышки: такой summary — не ответ пользователю, а «отписка».
 _FILLER_SUMMARY_RE = re.compile(
     r"^(?:готово|сделано|выполнено|план отменён|отменено|ок|ok|принято|done)[.!]?$",
     re.IGNORECASE,
@@ -381,12 +353,6 @@ def summarize_planner_failure(
     reason: str = "",
     asked_files: list | None = None,
 ) -> str:
-    """
-    Человеческая причина, почему планировщик не дал план.
-
-    Раньше на этом месте в чат уходило «Готово.», теперь — честная причина
-    с куском сырого ответа модели (без него дебажить невозможно).
-    """
     asked = [a for a in (asked_files or []) if a]
     if reason == "asked_present_files" and asked:
         return (
@@ -422,8 +388,6 @@ def summarize_planner_failure(
     )
 
 
-# DIRECT больше не имеет права на терминал: любые [RUN_COMMAND: ...] вырезаем
-# ещё до того, как ответ уйдёт в чат/IDE (у модели 3.5-flash-lite промпт не гарантия).
 _RUN_COMMAND_RE = re.compile(r"\[RUN_COMMAND[^\]]*\]", re.IGNORECASE)
 _CMD_FENCE_RE = re.compile(
     r"```(?:cmd|powershell|powershell5|bat|shell|sh|bash|console|terminal)\b[^\n]*\n.*?(?:```|\Z)",
@@ -435,12 +399,6 @@ _CMD_LINE_RE = re.compile(
 
 
 def _strip_run_command(text: str) -> tuple[str, list[str]]:
-    """
-    Убирает из ответа модели [RUN_COMMAND: ...] и «голые» терминальные команды.
-
-    Возвращает (очищенный текст, список вырезанных команд) — команды можно
-    показать пользователю как «предложено, но не выполнено».
-    """
     if not text:
         return text, []
 
@@ -477,13 +435,6 @@ _FILE_MENTION_RE = re.compile(
 
 
 def extract_mentioned_files(text: str, project_tree: str | None = None) -> list[str]:
-    """
-    Достаёт пути файлов, о которых модель говорит в прозе.
-
-    Нужно для Планировщика: вместо "need_files" он иногда пишет
-    «необходимо проверить js/entities.js и js/interiors.js». Такой ответ нельзя
-    показывать пользователю — сервер сам должен запросить эти файлы у IDE.
-    """
     if not text:
         return []
     tree = project_tree or ""
@@ -492,7 +443,6 @@ def extract_mentioned_files(text: str, project_tree: str | None = None) -> list[
         path = re.sub(r"^(\./)+", "", m.group(1).replace("\\", "/")).lstrip("/")
         if not path or path in found:
             continue
-        # Берём только реальные файлы проекта: либо есть в дереве, либо уже на сервере.
         if tree and os.path.basename(path) not in tree and path not in tree:
             continue
         found.append(path)
@@ -500,7 +450,6 @@ def extract_mentioned_files(text: str, project_tree: str | None = None) -> list[
 
 
 def _sync_paths_exist(files: list[str], file_manifest: list | None) -> bool:
-    """Для прямых (DIRECT) правок: все [SYNC: ...] в ответе — это реальные файлы на сервере."""
     if not files or not file_manifest:
         return False
     known = {f["path"] for f in file_manifest}
@@ -508,7 +457,6 @@ def _sync_paths_exist(files: list[str], file_manifest: list | None) -> bool:
 
 
 def _inject_sync_tag(text: str, files: list[str]) -> str:
-    """Добавляет [SYNC: путь] к ответу, где модель забыла тег (иначе правки не уедут на ПК)."""
     missing = [f for f in files if not re.search(rf"\[SYNC:\s*{re.escape(f)}\s*\]", text, re.IGNORECASE)]
     if not missing:
         return text
@@ -516,9 +464,7 @@ def _inject_sync_tag(text: str, files: list[str]) -> str:
     return f"{block}\n\n{text}".strip()
 
 
-# В подписи блока путь может содержать '/': ```js/entities.js — разрешаем его.
 _CODE_FENCE_RE = re.compile(r"```([^\s`]*)[ \t]*\n(.*?)(?:```|\Z)", re.DOTALL)
-# Если модель переписала почти весь файл — считаем это полной заменой.
 _FULL_REWRITE_MIN_LINES = 40
 
 
@@ -530,15 +476,6 @@ def _find_manifest_entry(rel_path: str, file_manifest: list | None) -> dict | No
 
 
 def _apply_code_patch(text: str, rel_path: str, file_manifest: list | None = None) -> str | None:
-    """
-    Применяет ```-блок из ответа DIRECT к файлу на сервере.
-
-    Два формата, которые модель реально выдаёт:
-      • полная перезапись — блок подписан путём/именем файла (```js/entities.js)
-        или содержит почти весь файл;
-      • фрагмент — контекстные строки «как в файле» + строки с '+' (как в diff).
-    Возвращает новое содержимое или None (тогда ответ остаётся обычным текстом).
-    """
     blocks = [(m.group(1) or "", m.group(2)) for m in _CODE_FENCE_RE.finditer(text or "")]
     if not blocks:
         return None
@@ -560,7 +497,6 @@ def _apply_code_patch(text: str, rel_path: str, file_manifest: list | None = Non
         lang_l = (lang or "").strip().lower()
         return bool(lang_l) and (rel_path.lower() in lang_l or fname.lower() in lang_l)
 
-    # 1) Фрагмент с '+'-строками (самый частый случай для мелких правок).
     ordered = [b for b in blocks if _named(b[0])] + [b for b in blocks if not _named(b[0])]
     for _lang, body in ordered:
         raw_lines = body.split("\n")
@@ -577,7 +513,6 @@ def _apply_code_patch(text: str, rel_path: str, file_manifest: list | None = Non
         if not added or not anchors:
             continue
 
-        # Контекстные строки должны идти подряд в текущем файле.
         match_at = None
         for i in range(len(current_lines) - len(anchors) + 1):
             if all(current_lines[i + j].rstrip() == anchors[j].rstrip() for j in range(len(anchors))):
@@ -597,12 +532,10 @@ def _apply_code_patch(text: str, rel_path: str, file_manifest: list | None = Non
         new_lines = current_lines[:match_at] + replacement + current_lines[file_i:]
         return "\n".join(new_lines) + ("\n" if current.endswith("\n") else "")
 
-    # 2) Полная перезапись: блок подписан этим файлом.
     for lang, body in blocks:
         if _named(lang):
             return body if body.endswith("\n") else body + "\n"
 
-    # 3) Один большой безымянный блок — считаем, что это новый файл целиком.
     big = [b for _l, b in blocks if len(b.splitlines()) >= _FULL_REWRITE_MIN_LINES]
     if len(big) == 1:
         body = big[0]
@@ -612,14 +545,6 @@ def _apply_code_patch(text: str, rel_path: str, file_manifest: list | None = Non
 
 
 def parse_direct_edit(text: str, file_manifest: list | None = None) -> dict | None:
-    """
-    Небольшая правка без планировщика: модель прислала патч в ```-блоке и
-    [SYNC: путь] для файла, который уже лежит на сервере.
-
-    Такой ответ раньше уходил в чат как обычный текст: файл на сервере не менялся,
-    на ПК ничего не приезжало, а модель на следующем шаге начинала «скачивать
-    curl'ом» уже имеющиеся файлы.
-    """
     s = (text or "").strip()
     if not s or "```" not in s:
         return None
@@ -635,15 +560,11 @@ def parse_direct_edit(text: str, file_manifest: list | None = None) -> dict | No
     return {"sync_files": sync_files}
 
 
-
 def parse_antigravity_call(text: str) -> dict | None:
     s = (text or "").strip()
     if not s:
         return None
 
-    # Старые/галлюцинированные теги: [CALL_ANTIGRAVITY ...], [ESCALATE_ANTIGRAVITY ...],
-    # а также [CALL_PLANNER] без двоеточия — иначе DIRECT «отвечал» служебной строкой
-    # в чат, и задача молча не запускалась.
     if re.search(r"\[ESCALATE_ANTIGRAVITY\b", s, flags=re.IGNORECASE):
         return {"task": None, "files": [], "network": False}
 
@@ -681,7 +602,6 @@ def parse_antigravity_call(text: str) -> dict | None:
 
 
 def _could_be_call_tag(text_upper: str) -> bool:
-    """True, пока ответ похож на служебный тег/команду — такой текст не стримим в UI."""
     compact = "".join(text_upper.split())
     for p in DECIDE_PREFIXES + CMD_PREFIXES:
         if p.startswith(compact) or compact.startswith(p):
@@ -709,7 +629,7 @@ async def run_direct(
         tree_txt = project_tree.strip()
         if len(tree_txt) > 5000:
             tree_txt = tree_txt[:5000] + "\n...[дерево обрезано]..."
-        context_sections.append(f"ДЕРЕВО ПРОЕКТА:\n{tree_txt}")
+        context_sections.append(f"ДЕРЕВО ПРОЕТА:\n{tree_txt}" if False else f"ДЕРЕВО ПРОЕКТА:\n{tree_txt}")
     else:
         context_sections.append("ДЕРЕВО ПРОЕКТА: отсутствует (при необходимости запроси [GET_TREE]).")
 
@@ -732,7 +652,6 @@ async def run_direct(
         config_kwargs["automatic_function_calling"] = afc_cfg
     config = types.GenerateContentConfig(**config_kwargs)
 
-    # Каждый новый запрос выбирает самый свободный ключ пула (assigned_key — только подсказка).
     if per_request_key:
         key_idx = key_pool.pick_key_for_request(model=model_name, avoid_index=assigned_key)
     elif assigned_key is not None and key_pool.is_usable(assigned_key, model=model_name):
@@ -798,9 +717,6 @@ async def run_direct(
 
         full_text = "".join(full_parts).strip()
 
-        # У DIRECT нет терминала: команды вырезаем ПЕРЕД всеми разборами,
-        # иначе [RUN_COMMAND: ...] уедет в IDE как действие (и попадёт в лог
-        # как «cmd.exe /d /s /c chcp 65001 && curl ...»).
         full_text, stripped_cmds = _strip_run_command(full_text)
         if stripped_cmds:
             logger.warning(
@@ -820,9 +736,6 @@ async def run_direct(
                 "assigned_key": key_idx,
             }
 
-        # Мелкая правка готового файла прямо в DIRECT: модель прислала патч в ```-блоке
-        # и [SYNC: путь]. Раньше это уходило в чат как текст (правка терялась), а на
-        # следующем шаге модель просила «скачать» уже имеющиеся файлы.
         edit_info = parse_direct_edit(full_text, file_manifest)
         if edit_info:
             patched = {}
@@ -895,7 +808,6 @@ async def run_planner(
     """Читает файлы (и скриншоты) с диска и строит пошаговый план через модель Планировщика (250K TPM)."""
     cfg = get_models_config()
     planner_model = to_api_model(cfg["router_model"])
-    # Планировщик берёт самый свободный ключ на момент запроса, а не ключ чата.
     if per_request_key:
         key_idx = key_pool.pick_key_for_request(model=planner_model, avoid_index=assigned_key)
     elif assigned_key is not None and key_pool.is_usable(assigned_key, model=planner_model):
@@ -914,19 +826,9 @@ async def run_planner(
         ordered_files.sort(key=lambda f: (0 if f["path"] in selected_norm else 1, -f.get("mtime", 0)))
 
     def _build_planner_messages(budget: int, shrink_images: bool = False) -> tuple[list, list]:
-        """
-        Собирает (file_blocks, image_parts) под заданный символьный бюджет.
-
-        ВАЖНО: бюджет — это сумма на ВСЕ файлы, а не «первые N, пока не кончится
-        место». Раньше цикл делал `break` на третьем файле, и планировщик видел
-        2 файла из 5: он просил остальные через need_files, сервер отвечал «они
-        уже на сервере» и выбрасывал запрос — модель оставалась без данных и
-        возвращала пустой план.
-        """
         blocks: list[str] = []
         imgs: list = []
 
-        # 1. Читаем все текстовые файлы (дёшево, локально).
         texts: list[tuple[str, str]] = []
         for f in ordered_files:
             disk_p = _resolve_disk_path(f)
@@ -954,7 +856,6 @@ async def run_planner(
         if not texts:
             return blocks, imgs
 
-        # 2. Делим бюджет поровну, чтобы в промпт попал КАЖДЫЙ файл.
         per_file = max(budget // len(texts), 4_000)
         for path, numbered in texts:
             if len(numbered) > per_file:
@@ -1010,15 +911,11 @@ async def run_planner(
         short_m = planner_model.replace("models/", "")
         await status_callback({"status": f"Планировщик ({short_m}) изучает файлы..."})
 
-    # Попытки: 1 «тяжёлая» + 2 повтора. Повторяем на ДРУГОМ ключе при
-    # 503/504/таймауте и при пустом плане (именно он давал «Готово.» в чат).
     attempts = PLANNER_ATTEMPTS
     last_err = None
     last_empty = None
     last_raw_text = ""
     last_out_tokens = 0
-    # Файлы, которые уже лежат на сервере: их повторный запрос — гарантированный
-    # тупик (сервер ответит «они уже на сервере» и выбросит задачу).
     have_paths = {f["path"] for f in (file_manifest or [])}
     have_names = {os.path.basename(p) for p in have_paths}
 
@@ -1026,8 +923,6 @@ async def run_planner(
         if attempt > 0:
             key_idx = key_pool.pick_key_for_request(model=planner_model, avoid_index=key_idx)
 
-        # На повторах после 503/504 контекст режем, а после пустого плана — НЕТ:
-        # там как раз наоборот, модели не хватило материала.
         shrink = attempt > 0 and not isinstance(last_err, EmptyPlanError)
         files_budget = PLANNER_FILES_CHAR_BUDGET if not shrink else PLANNER_RETRY_CHAR_BUDGET
         file_blocks, image_parts = _build_planner_messages(files_budget, shrink_images=shrink)
@@ -1085,8 +980,6 @@ async def run_planner(
                     reason="bad_json",
                 )
 
-            # Пустой план — это НЕ «Готово.»: модель либо не разобралась, либо
-            # скопировала форму прошлых пустых ответов из истории. Пробуем снова.
             if is_empty_plan(plan_data):
                 raise PlannerFailedError(
                     f"Пустой план (steps=0, need_files=0, summary пустой), out={u_out} ток.",
@@ -1095,8 +988,6 @@ async def run_planner(
                     reason="empty",
                 )
 
-            # Модель просит файлы, которые уже переданы -> повтор смысла не имеет:
-            # сервер сам отфильтрует их, и задача молча умрёт.
             requested_again = []
             for nf in (plan_data.get("need_files") or []):
                 clean_nf = re.sub(r"^(\./)+", "", str(nf).strip().replace("\\", "/")).lstrip("/")
@@ -1111,7 +1002,6 @@ async def run_planner(
                     asked_files=requested_again,
                 )
 
-            # Summary-«отписка» («Готово», «Сделано») — это не ответ.
             summary_txt = (plan_data.get("summary") or "").strip()
             if not (plan_data.get("steps") or []) and summary_txt and _FILLER_SUMMARY_RE.match(summary_txt):
                 raise PlannerFailedError(
@@ -1134,9 +1024,6 @@ async def run_planner(
             if empty_plan:
                 last_empty = e
 
-            # «Просит файлы, которые уже переданы» — детерминированный тупик:
-            # второй повтор даёт тот же ответ. Один раз пробуем с пометкой в
-            # промпте, дальше сразу отдаём ошибку, а не жжём время впустую.
             hopeless = empty_plan and getattr(e, "reason", "") == "asked_present_files" and attempt >= 1
 
             if (transient or empty_plan) and not hopeless and attempt < attempts - 1:
@@ -1153,16 +1040,13 @@ async def run_planner(
 
             if empty_plan:
                 logger.warning(
-                    f"⚠️ [PLANNER EMPTY] Как плана не дал (попыток: {attempt + 1}/{attempts}) — "
+                    f"⚠️ [PLANNER EMPTY] План не получен (попыток: {attempt + 1}/{attempts}) — "
                     f"возвращаем ошибку вместо «Готово.»: {str(e)[:300]}"
                 )
                 raise
 
             logger.warning(f"⚠️ [PLANNER ERROR] {e}")
-            # Ключ наказываем ТОЛЬКО за ошибки, которые действительно про ключ
-            # (401/403/429). Перегрузка Google и таймауты — не повод сажать
-            # живой ключ в паузу на 15 минут или на сутки.
-            if not transient and key_pool.classify_key_error(e):
+            if not transient and classify_key_error(e):
                 key_pool.register_key_error(key_idx, model=planner_model, exc=e)
             raise
 

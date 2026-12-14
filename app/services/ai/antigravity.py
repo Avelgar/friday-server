@@ -7,6 +7,7 @@ import logging
 import threading
 import urllib.parse
 from .key_pool import (
+    AG_KEY_COOLDOWN,
     GeminiKeyPool,
     create_genai_client,
     extract_interaction_text,
@@ -20,9 +21,8 @@ from .model_config import get_models_config, normalize_model_name
 
 logger = logging.getLogger("AI_Service")
 # --- Настройки наблюдения за песочницей ---
-# Сколько живёт одна песочница. 300с не хватало: агент с 6 файлами работал 4+ минуты.
 AG_INTERACTION_TIMEOUT_SEC = float(os.environ.get("AG_INTERACTION_TIMEOUT_SEC", 600))
-# Сколько раз переподключаться к стриму, прежде чем уйти в polling, и база backoff.
+AG_POLL_INTERVAL_SEC = max(0.5, float(os.environ.get("AG_POLL_INTERVAL_SEC", 1.0)))
 STREAM_MAX_ERRORS = max(1, int(os.environ.get("AG_STREAM_MAX_ERRORS", 4)))
 STREAM_RECONNECT_BASE_DELAY = 2.0
 SYS_DIRS = {".", "..", "usr", "bin", "lib", "lib64", "lib32", "libx32", "sbin", "proc", "sys", "dev", "etc", "var", "boot", "run", "srv", "snap", "media", "mnt"}
@@ -32,18 +32,18 @@ class BudgetExhaustedError(RuntimeError):
     """Остановка по потолку max_total_tokens."""
 
 
-# Лимиты Antigravity (на один ключ): 100K TPM и 100 запросов в сутки.
-# Внутренний лимитер на 92K TPM удалён: он считал TPM по всем ключам сразу и
-# заставлял сервер спать, хотя рядом простаивали 13 свободных ключей. Теперь
-# TPM считается на ключ: после каждого вызова ключ уходит в минуту
-# (key_pool.mark_ag_used), а следующий шаг берёт любой другой живой.
-AG_MAX_TOTAL_TOKENS = 100_000
-
-# Жёсткий лимит на один запуск Antigravity: суммарные токены (вход вместе с
-# кэшем + выход). Google агента на этой квоте не останавливает — контекст растёт
-# от шага к шагу, и один запуск «сделай игру» мог прочитать 700K+ токенов.
-# За такое превышение проект блокируют, поэтому лимит держим сами (см. TokenBudget).
-AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 100_000) or 100_000))
+# ВАЖНО:
+# 1) В `agent_config.max_total_tokens` Google НЕ считает кэшированные токены и проверяет лимит
+#    только между шагами (реально может превысить на 1 полный шаг).
+# 2) В квоту 100K TPM кэшированные токены СЧИТАЮТСЯ 1:1.
+# Поэтому:
+#   AG_MAX_TOTAL_TOKENS  = 50_000 (передаётся в Google как потолок некэшированных токенов)
+#   AG_HARD_TOKEN_LIMIT  = 70_000 (наш жёсткий потолок суммарных токенов С КЭШЕМ — запас ~30K на шаг до отмены)
+#   AG_MAX_START_TOKENS  = 22_000 (потолок стартового промпта с учётом ~7K скрытого промпта Google)
+AG_MAX_TOTAL_TOKENS = max(1, int(os.environ.get("AG_MAX_TOTAL_TOKENS", 50_000) or 50_000))
+AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 70_000) or 70_000))
+AG_HIDDEN_PROMPT_TOKENS = max(0, int(os.environ.get("AG_HIDDEN_PROMPT_TOKENS", 7_000) or 7_000))
+AG_MAX_START_TOKENS = max(1, int(os.environ.get("AG_MAX_START_TOKENS", 22_000) or 22_000))
 
 
 def _usage_tokens(usage) -> int:
@@ -65,23 +65,17 @@ def _usage_tokens(usage) -> int:
 
 class TokenBudget:
     """
-    Жёсткий лимит токенов на один запуск Antigravity.
+    Жёсткий лимит токенов на один запуск Antigravity (включая кэш).
 
-    Google не обрывает агента на квоте 100K, поэтому лимит держим сами. Запуск
-    отменяется, когда сумма уже перевалила порог или когда следующий шаг
-    гарантированно её перевалит: он не может быть дешевле предыдущего, потому что
-    история шагов только растёт.
-
-    В событии step.stop приходят два отчёта: usage — расход взаимодействия
-    накопленным итогом, step_usage — расход самого шага. Считаем по обоим и берём
-    максимум, чтобы ни при каком из вариантов не занизить расход.
+    Запуск отменяется, когда сумма уже достигла порога или когда следующий шаг
+    гарантированно выведет сумму за лимит.
     """
 
     def __init__(self, limit: int):
         self.limit = max(1, int(limit))
-        self.cumulative = 0    # суммарно за запуск по данным API
-        self.last_step = 0     # токены последнего шага
-        self.exceeded = False  # запуск остановлен по лимиту
+        self.cumulative = 0
+        self.last_step = 0
+        self.exceeded = False
         self._sum_steps = 0
         self._prev = 0
 
@@ -95,7 +89,8 @@ class TokenBudget:
         self._prev = self.cumulative
 
     def would_exceed_next(self) -> bool:
-        return self.cumulative > self.limit or (self.cumulative + self.last_step) > self.limit
+        projected_next = max(self.last_step, self.cumulative // 2 if self.cumulative else 0)
+        return self.cumulative >= self.limit or (self.cumulative + projected_next) > self.limit
 
 
 def _approx_tokens(text: str) -> int:
@@ -216,7 +211,7 @@ async def _observe_interaction(
             while True:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Песочница ({ag_model}) зависла дольше {int(timeout_sec)} секунд.")
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(AG_POLL_INTERVAL_SEC)
                 poll_count += 1
                 try:
                     interaction = await asyncio.wait_for(
@@ -239,8 +234,6 @@ async def _observe_interaction(
                     logger.info(f"🧩 [ANTIGRAVITY STEP #{logged_steps + 1}] {_describe_step(steps[logged_steps])}")
                     logged_steps += 1
 
-                # Жёсткий лимит: расход виден только по usage взаимодействия,
-                # поэтому последний шаг оцениваем по приросту с прошлого опроса.
                 if budget is not None:
                     budget.update(getattr(interaction, "usage", None), None)
                     if budget.would_exceed_next():
@@ -255,7 +248,7 @@ async def _observe_interaction(
 
                 status_raw = str(getattr(interaction, "status", "")).lower().strip()
                 elapsed = time.monotonic() - start_ts
-                if poll_count % 6 == 0:
+                if poll_count % 12 == 0:
                     logger.info(f"⏳ [ANTIGRAVITY POLLING] Статус: {status_raw} ({elapsed:.0f}с)")
                 if status_callback:
                     await status_callback({"status": f"Агент работает ({elapsed:.0f}с)..."})
@@ -266,8 +259,6 @@ async def _observe_interaction(
         stop_event = threading.Event()
         stream_holder = {"stream": None}
 
-        # Клиент переиспользуем между реконнектами: создание нового на каждый
-        # обрыв — это новый httpx-пул соединений и лишний «ключ в лог», а не лечение.
         if stream_client is None:
             stream_client = create_genai_client(api_keys, assigned_key, timeout=120000, with_retry_opt=False)
         sc = stream_client
@@ -354,8 +345,6 @@ async def _observe_interaction(
                             tot = getattr(u, "total_tokens", None) or 0
                             logger.info(f"   ↳ [STEP #{live_step_num} TOKENS] in={inp} cached={cac} out={out} total={tot}")
 
-                        # Жёсткий лимит: шаг уже оплачен, но следующий гарантированно
-                        # выведет сумму за квоту — отменяем запуск, не дожидаясь его.
                         if budget is not None:
                             budget.update(getattr(ev, "usage", None), getattr(ev, "step_usage", None))
                             if budget.would_exceed_next():
@@ -387,10 +376,6 @@ async def _observe_interaction(
                     except (TypeError, ValueError):
                         err_status = None
 
-                    # 400 FAILED_PRECONDITION / invalid_request на стриме не лечится
-                    # реконнектом: повтор с тем же last_event_id даст тот же ответ.
-                    # Уходим в polling СРАЗУ и БЕЗ last_event_id (иначе Google снова
-                    # ответит 400), чтобы не сжигать минуту из дедлайна песочницы.
                     client_error = (
                         err_status is not None and 400 <= err_status < 500 and err_status != 429
                     ) or any(
@@ -426,7 +411,6 @@ async def _observe_interaction(
                         use_streaming = False
                         last_event_id = None
                         break
-                    # backoff: 2с, 4с, 8с... (но не дольше дедлайна песочницы)
                     delay = min(STREAM_RECONNECT_BASE_DELAY * (2 ** (consecutive_errors - 1)), 10.0)
                     await asyncio.sleep(min(delay, max(0.5, deadline - time.monotonic() - 1.0)))
                     break
@@ -458,7 +442,6 @@ async def _observe_interaction(
             if got_terminal_event or st_raw in ("completed", "incomplete", "failed", "cancelled") or any(k in st_raw for k in ("complete", "fail", "cancel")):
                 return final_obj, "".join(streamed_text_parts)
 
-        # Запуск уже отменён по жёсткому лимиту — не переподключаемся к нему заново.
         if budget is not None and budget.exceeded:
             return final_obj, "".join(streamed_text_parts)
 
@@ -483,7 +466,6 @@ async def run_antigravity_agent(
     **kwargs,
 ):
     model_tag = "antigravity"
-    # Каждый новый запуск песочницы — на самом свободном ключе пула.
     if per_request_key:
         assigned_key = key_pool.pick_key_for_request(model=model_tag, avoid_index=assigned_key)
     elif assigned_key is None or not key_pool.is_usable(assigned_key, model=model_tag):
@@ -509,17 +491,24 @@ async def run_antigravity_agent(
     man_tok = _approx_tokens(parts["manifest"])
     hist_tok = _approx_tokens(parts["history"])
     task_tok = _approx_tokens(parts["task"])
-    est_tokens = max(500, sys_tok + tree_tok + man_tok + hist_tok + task_tok)
+    est_visible = max(500, sys_tok + tree_tok + man_tok + hist_tok + task_tok)
+    est_tokens = est_visible + AG_HIDDEN_PROMPT_TOKENS
+
+    # Не даём вызывающему коду поднять Google-лимит выше безопасного AG_HARD_TOKEN_LIMIT
+    safe_api_max_tokens = max(1, min(int(max_total_tokens or AG_MAX_TOTAL_TOKENS), AG_HARD_TOKEN_LIMIT))
+    hard_limit = AG_HARD_TOKEN_LIMIT
+    start_limit = min(hard_limit, AG_MAX_START_TOKENS)
 
     logger.info(
         "📤 [AG PAYLOAD BREAKDOWN]\n"
-        f"   модель={ag_model} | max_total_tokens={max_total_tokens} | key=#{assigned_key} | network={need_network}\n"
+        f"   модель={ag_model} | api_max_total_tokens={safe_api_max_tokens} | hard_limit={hard_limit} | key=#{assigned_key} | network={need_network}\n"
         f"   ├─ system_instruction: {len(AGENT_SYSTEM_INSTRUCTION)} симв. (~{sys_tok} ток.)\n"
         f"   ├─ дерево проекта:     {len(parts['tree'])} симв. (~{tree_tok} ток.)\n"
         f"   ├─ список curl:        {len(parts['manifest'])} симв. (~{man_tok} ток.)\n"
         f"   ├─ история:            {len(parts['history'])} симв. (~{hist_tok} ток.)\n"
         f"   ├─ запрос:             {len(parts['task'])} симв. (~{task_tok} ток.)\n"
-        f"   └─ ОЦЕНКА СТАРТА (in): ~{est_tokens} ток."
+        f"   ├─ скрытый промпт API: ~{AG_HIDDEN_PROMPT_TOKENS} ток.\n"
+        f"   └─ ОЦЕНКА СТАРТА (in): ~{est_tokens} ток. (порог старта {start_limit})"
     )
     logger.info(f"=== [AG SYSTEM INSTRUCTION] ===\n{AGENT_SYSTEM_INSTRUCTION}")
     logger.info(f"=== [AG INPUT] ===\n{full_input}")
@@ -528,25 +517,28 @@ async def run_antigravity_agent(
     if need_network:
         tools.extend([{"type": "google_search"}, {"type": "url_context"}])
 
-    # Жёсткий лимит на запуск: не больше квоты и не больше бюджета, который выделил
-    # вызывающий (шаг плана получает свою долю). Google агента не останавливает,
-    # поэтому проверяем сами — до отправки и на каждом шаге.
-    hard_limit = max(1, min(AG_HARD_TOKEN_LIMIT, int(max_total_tokens or AG_HARD_TOKEN_LIMIT)))
-    if est_tokens > hard_limit:
+    if est_tokens > start_limit:
         raise BudgetExhaustedError(
-            f"Стартовый запрос ~{est_tokens} ток. больше жёсткого лимита {hard_limit} ток. — "
-            f"запрос к Antigravity не отправлен."
+            f"Стартовый запрос ~{est_tokens} ток. (включая скрытый промпт) больше безопасного порога "
+            f"{start_limit} ток. — запрос к Antigravity не отправлен, чтобы не пробить 100K TPM."
         )
-    if est_tokens * 2 > hard_limit:
+    if est_tokens * 3 > hard_limit:
         logger.warning(
-            f"⚠️ [AG HARD LIMIT] Стартовый промпт ~{est_tokens} ток. — на второй шаг "
-            f"лимита {hard_limit} уже может не хватить."
+            f"⚠️ [AG HARD LIMIT] Стартовый промпт ~{est_tokens} ток. — на 3 витка может не хватить "
+            f"безопасного лимита {hard_limit} ток."
         )
     budget = TokenBudget(hard_limit)
 
     new_interaction_id = None
+    reserved = False
+    key_errored = False
+    ag_cooldown_applied = False
 
     try:
+        # Бронируем ключ ДО запуска, чтобы параллельный запрос/другой процесс не взял его в том же окне
+        key_pool.reserve_ag_key(assigned_key, cooldown=max(AG_INTERACTION_TIMEOUT_SEC + 30.0, AG_KEY_COOLDOWN))
+        reserved = True
+
         if status_callback:
             await status_callback({"status": f"Запуск песочницы ({ag_model}, ключ #{assigned_key})..."})
 
@@ -558,7 +550,7 @@ async def run_antigravity_agent(
             "agent_config": {
                 "type": "antigravity",
                 "model": ag_model,
-                "max_total_tokens": str(max_total_tokens),
+                "max_total_tokens": str(safe_api_max_tokens),
             },
             "environment": {
                 "type": "remote",
@@ -599,7 +591,6 @@ async def run_antigravity_agent(
             f"вышло(out)={usage['output']} | всего(total)={usage['total']}"
         )
 
-        # Финальная сверка: если по шагам usage не приходил, превышение видно только здесь.
         budget.update(getattr(interaction, "usage", None), None)
         if not budget.exceeded and budget.cumulative > budget.limit:
             budget.exceeded = True
@@ -612,15 +603,11 @@ async def run_antigravity_agent(
                 "⚠️ [AG HARD LIMIT] API не сообщил расход токенов — жёсткий лимит проверить не удалось."
             )
 
-        # Ключ израсходовал TPM (до 100K за один вызов) — сразу на минуту из
-        # ротации. Ставим ДО скачивания файлов: следующий шаг плана не должен
-        # успеть взять тот же ключ, пока идёт синхронизация.
-        # Это НЕ mark_success: снимать паузу здесь нельзя, следующий запрос
-        # на этом ключе сразу упрётся в 429.
+        # Ставим минутный кулдаун сразу по окончании интеракции (до скачивания файлов)
         key_pool.mark_ag_used(assigned_key)
+        ag_cooldown_applied = True
 
         if budget.exceeded:
-            # Отмена по лимиту — не сбой: отдаём то, что агент успел сделать.
             logger.error(
                 f"🛑 [AG HARD LIMIT] Запуск остановлен по жёсткому лимиту {budget.limit} ток. "
                 f"| потрачено {budget.cumulative} ток."
@@ -764,10 +751,10 @@ async def run_antigravity_agent(
                 )
         elif "incomplete" in status_raw:
             if output_text.strip():
-                output_text += f"\n\n[Достигнут лимит {max_total_tokens} токенов — часть работы сохранена.]"
+                output_text += f"\n\n[Достигнут лимит {safe_api_max_tokens} некэшированных токенов — часть работы сохранена.]"
             else:
                 raise BudgetExhaustedError(
-                    f"Агент упёрся в лимит {max_total_tokens} некэшированных токенов до выдачи ответа."
+                    f"Агент упёрся в лимит {safe_api_max_tokens} некэшированных токенов до выдачи ответа."
                 )
 
         return {
@@ -790,8 +777,13 @@ async def run_antigravity_agent(
             await _cancel_interaction_safe(api_keys, assigned_key, new_interaction_id)
         raise
     except Exception as e:
-        key_pool.register_key_error(assigned_key, model=model_tag, exc=e)
+        key_errored = bool(key_pool.register_key_error(assigned_key, model=model_tag, exc=e))
         raise
+    finally:
+        # Гарантированно снимаем длинную бронь и уводим ключ в минутный кулдаун (60с),
+        # даже если сработал таймаут, отмена или BudgetExhaustedError внутри песочницы.
+        if reserved and not ag_cooldown_applied and not key_errored:
+            key_pool.mark_ag_used(assigned_key)
 
 
 async def list_environment_files(api_keys: list[str], env_id: str, key_index: int = 0):

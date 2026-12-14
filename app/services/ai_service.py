@@ -93,7 +93,6 @@ class AIService:
             per_request_key=per_request_key,
         )
         if per_request_key:
-            # Direct's pool index must not be reused as an Antigravity chat key.
             result["assigned_key"] = assigned_key
         return result
 
@@ -121,7 +120,6 @@ class AIService:
             per_request_key=per_request_key,
         )
         if per_request_key:
-            # Planner's pool index must not become Antigravity's persisted key index.
             result["assigned_key"] = assigned_key
         return result
 
@@ -138,7 +136,7 @@ class AIService:
         selected_files: list = None,
         line_ranges: str = "",
         need_network: bool = False,
-        max_total_tokens: int = 100_000,
+        max_total_tokens: int = ag.AG_MAX_TOTAL_TOKENS,
         per_request_key: bool = True,
         **kwargs,
     ):

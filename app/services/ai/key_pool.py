@@ -8,10 +8,16 @@ import asyncio
 import logging
 import functools
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from google import genai
 from google.genai import types
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 logger = logging.getLogger("AI_Service")
 
@@ -81,9 +87,6 @@ def log_keys_loaded(keys: list[str]) -> None:
 
 
 # --- Пул потоков для синхронного genai-клиента -------------------------------
-# Python-дефолт (min(32, cpu+4)) на VPS = 6 потоков. Одна «живая» стрим-сессия
-# Antigravity держит поток всё время стрима, поэтому дефолтного пула не хватает
-# и новые asyncio.to_thread начинают стоять в очереди. Свой пул решает это.
 _AI_EXECUTOR = ThreadPoolExecutor(max_workers=64, thread_name_prefix="genai")
 
 
@@ -151,15 +154,10 @@ def is_transient_error(exc) -> bool:
     """
     Глобальная (не про конкретный ключ) временная ошибка бэкенда Gemini/прокси:
     5xx, DEADLINE_EXCEEDED, OVERLOADED, UNAVAILABLE, таймауты и обрывы сети.
-
-    Такие ошибки смысла «винить» ключ нет — надо повторить запрос, желательно
-    на ДРУГОМ ключе. В отличие от 400/401/403/404, где повтор не поможет.
     """
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return True
 
-    # httpx.ReadTimeout/ConnectTimeout/RemoteProtocolError дают пустой str(exc),
-    # поэтому смотрим на имена классов в MRO.
     type_names = {c.__name__.lower() for c in type(exc).__mro__}
     if any(("timeout" in n) or ("connecterror" in n) or ("transport" in n) for n in type_names):
         return True
@@ -174,9 +172,7 @@ def is_transient_error(exc) -> bool:
 
 def classify_key_error(exc) -> str | None:
     """
-    Классифицирует ошибку ключа по HTTP-коду/официальным маркерам, а НЕ по подстроке "401"
-    (раньше ошибка с "1401" в тексте банила живой ключ на сутки).
-
+    Классифицирует ошибку ключа по HTTP-коду/официальным маркерам.
     "invalid_key" — ключ/проект бесполезен: 401/403, API_KEY_INVALID, нулевая квота проекта;
     "rate_limit"  — временный лимит: 429/RESOURCE_EXHAUSTED, квота на минуту;
     None          — обычная ошибка (сеть, 5xx, кривой ответ модели), ключ трогать не нужно.
@@ -204,43 +200,79 @@ def classify_key_error(exc) -> str | None:
     return None
 
 
-
 class GeminiKeyPool:
     def __init__(self, keys: list[str], state_file: str = "/opt/friday/storage/key_pool_state.json"):
         self.keys = keys or []
         self._state_file = state_file
         self._lock = threading.Lock()
+        self._loaded_mtime = -1.0
         # state[model][str(idx)] = {"exhausted_until": float, "used_today": int, "errors_today": int, "last_used": float}
         self._state = {"date": self._today(), "models": {}}
-        # курсор круговой ротации (используется при KEY_STRATEGY=round_robin)
         self._rr: dict[str, int] = {}
-        self._load_state()
+        self._load_state_locked(force=True)
         log_keys_loaded(self.keys)
 
     def _today(self) -> str:
         return datetime.utcnow().strftime("%Y-%m-%d")
 
-    def _load_state(self):
+    @contextmanager
+    def _process_lock(self):
+        """Межпроцессная блокировка (WS + HTTP), чтобы процессы не затирали state друг друга."""
+        lock_fh = None
+        if fcntl is not None and self._state_file:
+            try:
+                os.makedirs(os.path.dirname(self._state_file), exist_ok=True)
+                lock_fh = open(f"{self._state_file}.lock", "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                if lock_fh is not None:
+                    try:
+                        lock_fh.close()
+                    except Exception:
+                        pass
+                    lock_fh = None
         try:
-            if os.path.exists(self._state_file):
-                with open(self._state_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict) and isinstance(data.get("models"), dict):
-                    self._state = data
-                    self._ensure_today_locked()
+            self._load_state_locked(force=False)
+            yield
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    lock_fh.close()
+                except Exception:
+                    pass
+
+    def _load_state_locked(self, force: bool = False):
+        try:
+            if not os.path.exists(self._state_file):
+                return
+            mtime = os.path.getmtime(self._state_file)
+            if not force and mtime == self._loaded_mtime:
+                return
+            with open(self._state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("models"), dict):
+                self._state = data
+                self._loaded_mtime = mtime
+                self._ensure_today_locked()
         except Exception as e:
-            logger.warning(f"⚠️ [Key Pool] Не удалось прочитать state: {e}")
+            if force:
+                logger.warning(f"⚠️ [Key Pool] Не удалось прочитать state: {e}")
 
     def _save_state_locked(self):
         try:
             os.makedirs(os.path.dirname(self._state_file), exist_ok=True)
-            # Временный файл уникален для процесса: WS- и HTTP-сервер пишут один и
-            # тот же state одновременно (на старте оба проверяют ключи), и общий
-            # ".tmp" давал гонку с подменой/потерей записи.
             tmp = f"{self._state_file}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self._state, f, ensure_ascii=False)
             os.replace(tmp, self._state_file)
+            try:
+                self._loaded_mtime = os.path.getmtime(self._state_file)
+            except Exception:
+                self._loaded_mtime = time.time()
         except Exception:
             pass
 
@@ -267,65 +299,95 @@ class GeminiKeyPool:
     def mark_exhausted(self, key_index: int, duration_seconds: float = 3600, model: str = "antigravity"):
         if not self.keys:
             return
-        with self._lock:
+        with self._lock, self._process_lock():
             entry = self._entry_locked(model, key_index)
-            entry["exhausted_until"] = time.time() + duration_seconds
-            entry.pop("dead", None)  # новая пауза заменяет прежнюю причину («заблокирован»)
+            new_until = time.time() + duration_seconds
+            entry["exhausted_until"] = max(float(entry.get("exhausted_until", 0.0)), new_until)
+            entry.pop("dead", None)
+            entry.pop("ag_reserved", None)
             entry["errors_today"] = int(entry.get("errors_today", 0)) + 1
             self._save_state_locked()
         logger.warning(f"🚫 [Key Pool] ({_norm_model(model)}) Ключ #{key_index} в паузе на {duration_seconds/60:.0f} мин.")
 
+    def reserve_ag_key(self, key_index: int, cooldown: float = 630.0):
+        """
+        Временная бронь ключа Antigravity ДО вызова API на всё время жизни песочницы.
+        Защищает от ситуации, когда параллельный запрос берёт тот же ключ,
+        пока первая песочница ещё не завершилась.
+        """
+        if not self.keys:
+            return
+        now = time.time()
+        with self._lock, self._process_lock():
+            entry = self._entry_locked("antigravity", key_index)
+            if entry.get("dead"):
+                return
+            reserve_until = now + float(cooldown)
+            if float(entry.get("exhausted_until", 0.0)) < reserve_until:
+                entry["exhausted_until"] = reserve_until
+                entry["ag_reserved"] = True
+            entry["last_used"] = now
+            self._save_state_locked()
+
     def mark_ag_used(self, key_index: int, cooldown: float = None):
         """
         Antigravity израсходовал TPM ключа — уводим его из ротации на минуту.
-
-        Лимит песочницы 100K токенов в минуту на ключ. Один вызов съедает
-        60-100K, поэтому после него ключ бесполезен до сброса окна: следующий
-        запрос на нём гарантированно получит 429. Вызывается ЯВНО вместо
-        mark_success (тот, наоборот, снимает паузу).
+        Не сокращает более долгий бан (429 / invalid_key), если он уже выставлен.
         """
         if not self.keys:
             return
         secs = AG_KEY_COOLDOWN if cooldown is None else cooldown
-        with self._lock:
+        now = time.time()
+        new_until = now + secs
+        applied = True
+        with self._lock, self._process_lock():
             entry = self._entry_locked("antigravity", key_index)
-            entry["exhausted_until"] = time.time() + secs
-            entry.pop("dead", None)
-            entry["last_used"] = time.time()
+            was_reserved = bool(entry.pop("ag_reserved", False))
+            if entry.get("dead"):
+                applied = False
+            elif was_reserved:
+                # Снимаем длинную бронь на время выполнения и ставим реальный кулдаун 60с от завершения
+                entry["exhausted_until"] = new_until
+            else:
+                cur_until = float(entry.get("exhausted_until", 0.0))
+                if cur_until <= new_until:
+                    entry["exhausted_until"] = new_until
+                else:
+                    applied = False
+            entry["last_used"] = now
             self._save_state_locked()
-        logger.info(
-            f"⏸️ [Key Pool] Antigravity ключ {format_key_label(self.keys, key_index)} "
-            f"в паузе {secs:.0f}с (израсходован TPM)"
-        )
+        if applied:
+            logger.info(
+                f"⏸️ [Key Pool] Antigravity ключ {format_key_label(self.keys, key_index)} "
+                f"в паузе {secs:.0f}с (израсходован TPM)"
+            )
 
     def mark_success(self, key_index: int, model: str = "antigravity"):
         if not self.keys:
             return
-        with self._lock:
+        with self._lock, self._process_lock():
             entry = self._entry_locked(model, key_index)
             entry["exhausted_until"] = 0.0
             entry.pop("dead", None)
+            entry.pop("ag_reserved", None)
             self._save_state_locked()
 
     def mark_alive(self, key_index: int):
         """
         Ключ только что подтвердил работоспособность (проверка при старте) —
         снимаем с него пометку «заблокирован» по всем моделям.
-
-        Короткие паузы (rate limit, TPM Antigravity) не трогаем: их мог выставить
-        другой процесс прямо сейчас, и снятие паузы отправило бы в ключ запрос,
-        который гарантированно упрётся в лимит.
         """
         if not self.keys:
             return
         cleared = 0
-        with self._lock:
+        with self._lock, self._process_lock():
             self._ensure_today_locked()
             models_map = self._state.setdefault("models", {})
             for m in list(models_map.keys()):
                 entry = self._entry_locked(m, key_index)
                 if entry.pop("dead", False):
                     entry["exhausted_until"] = 0.0
+                    entry.pop("ag_reserved", None)
                     cleared += 1
             if cleared:
                 self._save_state_locked()
@@ -340,13 +402,14 @@ class GeminiKeyPool:
             return True
         if key_index < 0 or key_index >= len(self.keys):
             return False
-        with self._lock:
+        with self._lock, self._process_lock():
             entry = self._entry_locked(model, key_index)
             until = float(entry.get("exhausted_until", 0.0))
             if until <= 0:
                 return True
             if time.time() >= until:
                 entry["exhausted_until"] = 0.0
+                entry.pop("ag_reserved", None)
                 self._save_state_locked()
                 return True
             return False
@@ -360,7 +423,7 @@ class GeminiKeyPool:
         excluded = exclude_indices or set()
         now = time.time()
 
-        with self._lock:
+        with self._lock, self._process_lock():
             self._ensure_today_locked()
             candidates = [i for i in range(total) if i not in excluded]
             if not candidates:
@@ -374,6 +437,7 @@ class GeminiKeyPool:
                     continue
                 if until > 0:
                     entry["exhausted_until"] = 0.0
+                    entry.pop("ag_reserved", None)
                 usable.append((
                     int(entry.get("errors_today", 0)),
                     int(entry.get("used_today", 0)),
@@ -386,12 +450,13 @@ class GeminiKeyPool:
                 usable.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
                 chosen = usable[0][4]
             else:
-                # Все кандидаты в бане — берём тот, у которого бан заканчивается раньше всех
                 chosen = min(
                     candidates,
                     key=lambda idx: float(self._entry_locked(model, idx).get("exhausted_until", 0.0))
                 )
-                self._entry_locked(model, chosen)["exhausted_until"] = 0.0
+                chosen_e = self._entry_locked(model, chosen)
+                chosen_e["exhausted_until"] = 0.0
+                chosen_e.pop("ag_reserved", None)
 
             chosen_entry = self._entry_locked(model, chosen)
             chosen_entry["used_today"] = int(chosen_entry.get("used_today", 0)) + 1
@@ -404,12 +469,6 @@ class GeminiKeyPool:
         return self.get_best_key(model=model, exclude_indices=excl)
 
     def pick_key_for_request(self, model: str = "antigravity", avoid_index: int | None = None) -> int:
-        """
-        Ключ для НОВОГО запроса: каждый запрос заново выбирает самый свободный ключ.
-
-        freest (по умолчанию) — get_freest_key(): нагрузка считается по всем моделям сразу;
-        round_robin — строго по кругу (KEY_STRATEGY=round_robin в окружении).
-        """
         total = len(self.keys)
         if total <= 1:
             return 0
@@ -418,14 +477,6 @@ class GeminiKeyPool:
         return self.get_freest_key(model=model)
 
     def get_freest_key(self, model: str = "antigravity", exclude_indices: set[int] = None) -> int:
-        """
-        Самый свободный ключ на текущий момент.
-
-        Нагрузка (ошибки / использований за сутки / когда использовался) считается
-        по ВСЕМ моделям сразу, иначе Direct, Планировщик и Antigravity живут в разных
-        счётчиках и получают один и тот же «нулевой» ключ.
-        Пауза (exhausted_until) учитывается только для запрошенной модели.
-        """
         total = len(self.keys)
         if total <= 1:
             return 0
@@ -434,22 +485,23 @@ class GeminiKeyPool:
         m = _norm_model(model)
         now = time.time()
 
-        with self._lock:
+        with self._lock, self._process_lock():
             self._ensure_today_locked()
             candidates = [i for i in range(total) if i not in excluded]
             if not candidates:
                 candidates = list(range(total))
 
             models_map = self._state.setdefault("models", {})
-            buckets = list(models_map.values())   # снимок: _entry_locked может добавить запись
+            buckets = list(models_map.values())
             scored = []
             for idx in candidates:
                 entry_m = self._entry_locked(m, idx)
                 until = float(entry_m.get("exhausted_until", 0.0))
                 if until > now:
-                    continue                      # ключ в паузе для этой модели
+                    continue
                 if until > 0:
                     entry_m["exhausted_until"] = 0.0
+                    entry_m.pop("ag_reserved", None)
 
                 used_total = 0
                 errors_total = 0
@@ -467,9 +519,10 @@ class GeminiKeyPool:
                 scored.sort(key=lambda x: x[:4])
                 chosen = scored[0][4]
             else:
-                # все кандидаты в паузе — берём того, у кого она кончается раньше всех
                 chosen = min(candidates, key=lambda i: float(self._entry_locked(m, i).get("exhausted_until", 0.0)))
-                self._entry_locked(m, chosen)["exhausted_until"] = 0.0
+                chosen_e = self._entry_locked(m, chosen)
+                chosen_e["exhausted_until"] = 0.0
+                chosen_e.pop("ag_reserved", None)
 
             entry = self._entry_locked(m, chosen)
             entry["used_today"] = int(entry.get("used_today", 0)) + 1
@@ -486,7 +539,7 @@ class GeminiKeyPool:
         m = _norm_model(model)
         now = time.time()
 
-        with self._lock:
+        with self._lock, self._process_lock():
             start = int(self._rr.get(m, 0)) % total
             order = [(start + step) % total for step in range(total)]
 
@@ -498,18 +551,19 @@ class GeminiKeyPool:
                     continue
                 if until > 0:
                     entry["exhausted_until"] = 0.0
+                    entry.pop("ag_reserved", None)
                 usable.append(idx)
 
-            # не отдавать тот же ключ, что был выдан предыдущим шагом этого же запроса
             if avoid_index is not None and len(usable) > 1 and usable[0] == avoid_index:
                 usable.append(usable.pop(0))
 
             if usable:
                 chosen = usable[0]
             else:
-                # все в паузе — берём того, у кого пауза кончается раньше всех
                 chosen = min(order, key=lambda i: float(self._entry_locked(m, i).get("exhausted_until", 0.0)))
-                self._entry_locked(m, chosen)["exhausted_until"] = 0.0
+                chosen_e = self._entry_locked(m, chosen)
+                chosen_e["exhausted_until"] = 0.0
+                chosen_e.pop("ag_reserved", None)
 
             self._rr[m] = (chosen + 1) % total
             entry = self._entry_locked(m, chosen)
@@ -528,12 +582,6 @@ class GeminiKeyPool:
         invalid_cooldown: float = None,
         rate_cooldown: float = None,
     ) -> str | None:
-        """
-        Единая реакция на ошибку ключа.
-        invalid_key (401/403/API_KEY_INVALID) — пауза по всем моделям (24ч по умолчанию);
-        rate_limit (429/квота)             — пауза только для этой модели (15 мин по умолчанию).
-        Возвращает тип ошибки или None, если ключ трогать не нужно.
-        """
         kind = classify_key_error(exc)
         if kind == "invalid_key":
             self.mark_dead_all_models(
@@ -557,15 +605,9 @@ class GeminiKeyPool:
         return self.get_next_key(exclude_index=exclude_index, model=model)
 
     def mark_dead_all_models(self, key_index: int, duration_seconds: float = 86400, extra_models=None):
-        """
-        Блокирует ключ для всех моделей (по умолчанию на сутки).
-
-        extra_models — модели, которых ещё нет в state (например, текущие модели
-        из настроек при проверке ключей на старте): по ним пауза тоже выставляется.
-        """
         if not self.keys:
             return
-        with self._lock:
+        with self._lock, self._process_lock():
             until = time.time() + duration_seconds
             models_map = self._state.setdefault("models", {})
             all_models = set(models_map.keys()) | {"antigravity", "gemini-3.5-flash-lite"}
@@ -576,6 +618,7 @@ class GeminiKeyPool:
                 entry = self._entry_locked(m, key_index)
                 entry["exhausted_until"] = until
                 entry["dead"] = True
+                entry.pop("ag_reserved", None)
                 entry["errors_today"] = int(entry.get("errors_today", 0)) + 10
             self._save_state_locked()
         logger.error(
@@ -601,7 +644,8 @@ def build_http_options(timeout=60000, with_retry_opt: bool = True):
         kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
 
     return types.HttpOptions(**kwargs)
-        
+
+
 def create_genai_client(api_keys: list[str], key_index: int = 0, timeout=180000, with_retry_opt: bool = True):
     """Единственная точка, где ключ «ставится» в клиент — здесь же он пишется в лог."""
     if not api_keys:
@@ -628,15 +672,6 @@ def create_genai_client(api_keys: list[str], key_index: int = 0, timeout=180000,
 
 
 async def run_generate_content_in_thread(client, timeout_sec: float = None, **gen_kwargs):
-    """
-    Один не-стриминговый generate_content в ВЫДЕЛЕННОМ пуле потоков.
-
-    Зачем: httpx-таймаут genai на практике срабатывает не всегда, и зависший
-    запрос продолжает держать поток. В дефолтном пуле Python (min(32, cpu+4) =
-    6 потоков на 2-vCPU VPS) пара таких «зомби» + стрим песочницы полностью
-    блокируют очередь — снаружи это выглядит как «сервер завис».
-    Здесь пул на 64 потока, а жёсткий дедлайн держит asyncio.wait_for.
-    """
     loop = asyncio.get_running_loop()
     call = functools.partial(client.models.generate_content, **gen_kwargs)
     fut = loop.run_in_executor(_AI_EXECUTOR, call)
@@ -645,8 +680,6 @@ async def run_generate_content_in_thread(client, timeout_sec: float = None, **ge
             return await asyncio.wait_for(fut, timeout=timeout_sec)
         return await fut
     except (asyncio.TimeoutError, asyncio.CancelledError):
-        # Поток прервать нельзя (concurrent.futures), но future снимаем с ожидания,
-        # чтобы задача наверху не висела.
         fut.cancel()
         raise
 
