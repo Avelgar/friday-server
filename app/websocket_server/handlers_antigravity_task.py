@@ -551,13 +551,16 @@ async def handle_antigravity_task(websocket, data):
                 manifest_names = {os.path.basename(p) for p in manifest_paths}
 
                 def _missing(cands):
-                    return [
-                        f for f in cands
-                        if f not in manifest_paths
-                        and os.path.basename(f) not in manifest_names
-                        and project_tree
-                        and os.path.basename(f) in project_tree
-                    ]
+                    res = []
+                    for f in cands:
+                        clean_f = re.sub(r"^(\./)+", "", str(f).strip().replace("\\", "/")).lstrip("/")
+                        if not clean_f or clean_f in manifest_paths:
+                            continue
+                        if "/" not in clean_f and clean_f in manifest_names:
+                            continue
+                        if project_tree and os.path.basename(clean_f) in project_tree:
+                            res.append(clean_f)
+                    return res
 
                 missing_on_server = _missing(cand_files)
 

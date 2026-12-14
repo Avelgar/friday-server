@@ -125,7 +125,7 @@ def format_manifest_block(
         others = [f for f in ordered if f["path"] not in selected_norm]
         ordered = priority + others[:6]
     else:
-        ordered = ordered[:15]
+        ordered = ordered[:50]
 
     lines = []
     for f in ordered:
@@ -946,6 +946,13 @@ async def run_planner(
     last_out_tokens = 0
     have_paths = {f["path"] for f in (file_manifest or [])}
     have_names = {os.path.basename(p) for p in have_paths}
+    requested_again = []
+            for nf in (plan_data.get("need_files") or []):
+                clean_nf = re.sub(r"^(\./)+", "", str(nf).strip().replace("\\", "/")).lstrip("/")
+                # По basename сверяем только если путь указан без папки (без '/'),
+                # иначе districts/desert/config.json ошибочно совпадает с districts/default/config.json
+                if clean_nf in have_paths or ("/" not in clean_nf and clean_nf in have_names):
+                    requested_again.append(clean_nf)
 
     for attempt in range(attempts):
         attempt_model = model_chain[min(model_pos, len(model_chain) - 1)]
@@ -1063,10 +1070,9 @@ async def run_planner(
             model_missing = _is_model_unavailable_error(e)
             empty_plan = isinstance(e, EmptyPlanError)
             key_kind = classify_key_error(e)
-            if empty_plan:
-                last_empty = e
-
-            hopeless = empty_plan and getattr(e, "reason", "") == "asked_present_files" and attempt >= 1
+            if empty_plan and getattr(e, "reason", "") == "asked_present_files":
+                asked_present_count += 1
+            hopeless = empty_plan and getattr(e, "reason", "") == "asked_present_files" and asked_present_count >= 2
 
             can_switch_model = (transient or model_missing or key_kind == "rate_limit") and (model_pos + 1 < len(model_chain))
             if key_kind == "rate_limit":

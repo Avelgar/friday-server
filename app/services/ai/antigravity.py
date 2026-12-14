@@ -774,7 +774,8 @@ async def run_antigravity_agent(
                     ep = re.sub(r"^(\./)+", "", raw_ep.lstrip("/"))
                     if ep.startswith("workspace/"):
                         ep = ep[len("workspace/"):]
-                    if ep in selected_norm or os.path.basename(ep) in selected_names:
+                    allow_basename = any("/" not in s for s in selected_norm)
+                    if ep in selected_norm or (allow_basename and os.path.basename(ep) in selected_names):
                         content = await _try_download_from_env(raw_ep)
                         if content is None:
                             continue
@@ -863,7 +864,7 @@ async def run_antigravity_agent(
 
                 for rp in real_paths_in_env:
                     norm_rp = rp.lstrip("/")
-                    if norm_rp == clean_path or norm_rp.endswith("/" + clean_path) or os.path.basename(norm_rp) == fname:
+                    if norm_rp == clean_path or norm_rp.endswith("/" + clean_path) or ("/" not in clean_path and os.path.basename(norm_rp) == fname):
                         content = await _try_download_from_env(rp)
                         if content is not None:
                             os.makedirs(os.path.dirname(local_server_path), exist_ok=True)
