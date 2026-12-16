@@ -9,6 +9,7 @@ import threading
 import urllib.parse
 from .key_pool import (
     AG_KEY_COOLDOWN,
+    KEY_STRATEGY,
     GeminiKeyPool,
     create_genai_client,
     extract_interaction_text,
@@ -32,10 +33,10 @@ SYS_DIRS = {".", "..", "usr", "bin", "lib", "lib64", "lib32", "libx32", "sbin", 
 AG_MAX_TOTAL_TOKENS = max(1, int(os.environ.get("AG_MAX_TOTAL_TOKENS", 50_000) or 50_000))
 AG_HARD_TOKEN_LIMIT = max(1, int(os.environ.get("AG_HARD_TOKEN_LIMIT", 70_000) or 70_000))
 AG_HIDDEN_PROMPT_TOKENS = max(0, int(os.environ.get("AG_HIDDEN_PROMPT_TOKENS", 7_000) or 7_000))
-AG_MAX_START_TOKENS = max(1, int(os.environ.get("AG_MAX_START_TOKENS", 22_000) or 22_000))
+AG_MAX_START_TOKENS = max(1, int(os.environ.get("AG_MAX_START_TOKENS", 25_000) or 25_000))
 
-AG_EMBED_SINGLE_MAX_BYTES = 12_000
-AG_EMBED_TOTAL_MAX_CHARS = 14_000
+AG_EMBED_SINGLE_MAX_BYTES = 20_000
+AG_EMBED_TOTAL_MAX_CHARS = 22_000
 _NON_TEXT_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
     ".docx", ".xlsx", ".pptx", ".pdf", ".stl", ".obj", ".fbx", ".glb",
@@ -100,6 +101,16 @@ def _clean_empty_ready_code_block(prompt_text: str) -> str:
     return _EMPTY_READY_CODE_RE.sub("\n", prompt_text or "").strip()
 
 
+def _filter_ag_history(recent_history: list | None) -> list:
+    """В песочнице достаточно последней короткой реплики пользователя — остальное уже есть в # Задача этого шага."""
+    for m in reversed(recent_history or []):
+        if m.get("role") == "user":
+            txt = (m.get("text") or "").strip()
+            if txt and txt.lower() not in ("выполнить план", "да, выполнить план"):
+                return [{"role": "user", "text": txt[:600]}]
+    return []
+
+
 def _local_manifest_sha256(file_manifest: list | None, rel_path: str) -> str | None:
     norm_target = re.sub(r"^(\./)+", "", str(rel_path or "").strip().replace("\\", "/")).lstrip("/")
     for f in (file_manifest or []):
@@ -144,7 +155,7 @@ def _build_embedded_target_files(
         if ext in _NON_TEXT_EXTS:
             continue
         is_target = rel_path in selected_norm
-        max_bytes = AG_EMBED_SINGLE_MAX_BYTES if is_target else 5_000
+        max_bytes = AG_EMBED_SINGLE_MAX_BYTES if is_target else 7_000
         if int(f.get("size", 0) or 0) > max_bytes:
             continue
 
@@ -516,7 +527,6 @@ async def _observe_interaction(
         try:
             check_client = create_genai_client(api_keys, assigned_key, timeout=30000)
             checked = await asyncio.wait_for(run_in_ai_executor(check_client.interactions.get, id=interaction_id), timeout=25.0)
-            # Если сразу в момент terminal event API вернул пустой snapshot — ждём 1.5с и дочитываем
             if got_terminal_event and checked is not None:
                 c_steps = getattr(checked, "steps", None) or []
                 c_txt = _extract_text_any(checked, streamed_fallback="".join(streamed_text_parts))
@@ -574,7 +584,7 @@ async def run_antigravity_agent(
 
     parts = format_stateless_prompt_parts(
         prompt_text=effective_prompt,
-        recent_history=recent_history,
+        recent_history=_filter_ag_history(recent_history),
         project_tree=project_tree,
         file_manifest=file_manifest,
         selected_files=selected_files,
@@ -631,34 +641,83 @@ async def run_antigravity_agent(
     key_errored = False
     ag_cooldown_applied = False
 
+    req_kwargs = {
+        "agent": "antigravity-preview-09-2026",
+        "background": True,
+        "system_instruction": AGENT_SYSTEM_INSTRUCTION,
+        "tools": tools,
+        "agent_config": {
+            "type": "antigravity",
+            "model": ag_model,
+            "max_total_tokens": str(safe_api_max_tokens),
+        },
+        "environment": {
+            "type": "remote",
+        },
+        "input": full_input,
+    }
+
     try:
-        key_pool.reserve_ag_key(assigned_key, cooldown=max(AG_INTERACTION_TIMEOUT_SEC + 30.0, AG_KEY_COOLDOWN))
-        reserved = True
+        tried_keys: set[int] = set()
+        total_keys = len(api_keys or [])
+        max_create_attempts = max(1, min(total_keys, 5))
+        interaction = None
+        last_create_err = None
 
-        if status_callback:
-            await status_callback({"status": f"Запуск песочницы ({ag_model}, ключ #{assigned_key})..."})
+        for create_attempt in range(max_create_attempts):
+            if create_attempt > 0:
+                usable = [
+                    i for i in range(total_keys)
+                    if i not in tried_keys and key_pool.is_usable(i, model=model_tag)
+                ]
+                if not usable:
+                    raise last_create_err
+                if KEY_STRATEGY == "round_robin":
+                    assigned_key = key_pool.next_rotating_key(model=model_tag, avoid_index=assigned_key)
+                    if assigned_key in tried_keys or not key_pool.is_usable(assigned_key, model=model_tag):
+                        assigned_key = usable[0]
+                else:
+                    assigned_key = key_pool.get_freest_key(model=model_tag, exclude_indices=tried_keys)
+                    if assigned_key in tried_keys:
+                        assigned_key = usable[0]
 
-        req_kwargs = {
-            "agent": "antigravity-preview-09-2026",
-            "background": True,
-            "system_instruction": AGENT_SYSTEM_INSTRUCTION,
-            "tools": tools,
-            "agent_config": {
-                "type": "antigravity",
-                "model": ag_model,
-                "max_total_tokens": str(safe_api_max_tokens),
-            },
-            "environment": {
-                "type": "remote",
-            },
-            "input": full_input,
-        }
+            tried_keys.add(assigned_key)
+            reserved = False
+            key_errored = False
 
-        create_client = create_genai_client(api_keys, assigned_key, timeout=25000)
-        interaction = await asyncio.wait_for(
-            run_in_ai_executor(create_client.interactions.create, **req_kwargs),
-            timeout=30.0
-        )
+            try:
+                key_pool.reserve_ag_key(
+                    assigned_key,
+                    cooldown=max(AG_INTERACTION_TIMEOUT_SEC + 30.0, AG_KEY_COOLDOWN),
+                )
+                reserved = True
+
+                if status_callback:
+                    await status_callback({"status": f"Запуск песочницы ({ag_model}, ключ #{assigned_key})..."})
+
+                create_client = create_genai_client(api_keys, assigned_key, timeout=25000)
+                interaction = await asyncio.wait_for(
+                    run_in_ai_executor(create_client.interactions.create, **req_kwargs),
+                    timeout=30.0
+                )
+                break
+            except Exception as ce:
+                last_create_err = ce
+                kind = key_pool.register_key_error(assigned_key, model=model_tag, exc=ce)
+                key_errored = bool(kind)
+                if not key_errored and reserved:
+                    key_pool.mark_ag_used(assigned_key, cooldown=15.0)
+                reserved = False
+
+                retryable = (kind in ("invalid_key", "rate_limit")) or is_transient_error(ce)
+                if retryable and create_attempt + 1 < max_create_attempts:
+                    logger.warning(
+                        f"🔁 [AG CREATE RETRY {create_attempt + 1}/{max_create_attempts}] "
+                        f"Ключ #{assigned_key} не смог создать песочницу ({kind or type(ce).__name__}) — пробуем другой..."
+                    )
+                    await asyncio.sleep(0.5 if kind == "invalid_key" else 1.5)
+                    continue
+                raise
 
         new_interaction_id = interaction.id
         env_id = interaction.environment_id
@@ -755,8 +814,6 @@ async def run_antigravity_agent(
 
         file_urls = {}
 
-        # Если агент забыл написать [SYNC: ...] или вернул пустой ответ (даже при status=completed),
-        # проверяем env_id: если целевой файл лежит там и его sha256 отличается от старого — спасаем его!
         if not sync_matches and env_id and selected_files:
             try:
                 env_files = await list_environment_files(api_keys, env_id, key_index=assigned_key)
@@ -766,6 +823,7 @@ async def run_antigravity_agent(
                     for f in selected_files if f and f.strip()
                 }
                 selected_names = {os.path.basename(s) for s in selected_norm}
+                allow_basename = any("/" not in s for s in selected_norm)
                 save_dir = os.path.abspath(os.path.join('/opt/friday/storage/uploads', os.path.basename(chat_uid or 'common')))
                 os.makedirs(save_dir, exist_ok=True)
 
@@ -774,7 +832,6 @@ async def run_antigravity_agent(
                     ep = re.sub(r"^(\./)+", "", raw_ep.lstrip("/"))
                     if ep.startswith("workspace/"):
                         ep = ep[len("workspace/"):]
-                    allow_basename = any("/" not in s for s in selected_norm)
                     if ep in selected_norm or (allow_basename and os.path.basename(ep) in selected_names):
                         content = await _try_download_from_env(raw_ep)
                         if content is None:
@@ -844,21 +901,24 @@ async def run_antigravity_agent(
                         for top_f in getattr(top_resp, "files", []) or []:
                             tname = (getattr(top_f, "name", "") or "").strip("/")
                             ttype = str(getattr(top_f, "type", "")).lower()
-                            if not tname or tname in SYS_DIRS:
+                            if not tname or tname in SYS_DIRS or tname.startswith("."):
                                 continue
                             if "dir" not in ttype:
                                 real_paths_in_env.append(getattr(top_f, "path", None) or tname)
                             else:
-                                sub_resp = await asyncio.wait_for(
-                                    run_in_ai_executor(env_client.environments.files.list, environment=env_id, path=tname, recursive=True),
-                                    timeout=30.0
-                                )
-                                for sf_item in getattr(sub_resp, "files", []) or []:
-                                    if "dir" in str(getattr(sf_item, "type", "")).lower():
-                                        continue
-                                    spath = getattr(sf_item, "path", None) or getattr(sf_item, "name", "")
-                                    if spath and "__pycache__" not in spath:
-                                        real_paths_in_env.append(spath)
+                                try:
+                                    sub_resp = await asyncio.wait_for(
+                                        run_in_ai_executor(env_client.environments.files.list, environment=env_id, path=tname, recursive=True),
+                                        timeout=30.0
+                                    )
+                                    for sf_item in getattr(sub_resp, "files", []) or []:
+                                        if "dir" in str(getattr(sf_item, "type", "")).lower():
+                                            continue
+                                        spath = getattr(sf_item, "path", None) or getattr(sf_item, "name", "")
+                                        if spath and "__pycache__" not in spath:
+                                            real_paths_in_env.append(spath)
+                                except Exception:
+                                    continue
                     except Exception as le:
                         logger.warning(f"⚠️ [ENV FILES] Ошибка поиска: {le}")
 
@@ -936,16 +996,20 @@ async def list_environment_files(api_keys: list[str], env_id: str, key_index: in
     for top_f in getattr(top_resp, "files", []) or []:
         tname = (getattr(top_f, "name", "") or "").strip("/")
         ttype = str(getattr(top_f, "type", "")).lower()
-        if not tname or tname in SYS_DIRS:
+        if not tname or tname in SYS_DIRS or tname.startswith("."):
             continue
         if "dir" not in ttype:
             spath = getattr(top_f, "path", None) or tname
             items.append({"path": spath, "name": os.path.basename(spath), "size": int(getattr(top_f, "size_bytes", 0) or 0)})
         else:
-            sub_resp = await asyncio.wait_for(
-                run_in_ai_executor(client.environments.files.list, environment=env_id, path=tname, recursive=True),
-                timeout=30.0
-            )
+            try:
+                sub_resp = await asyncio.wait_for(
+                    run_in_ai_executor(client.environments.files.list, environment=env_id, path=tname, recursive=True),
+                    timeout=30.0
+                )
+            except Exception as se:
+                logger.warning(f"⚠️ [ENV LIST SUBDIR] '{tname}': {se}")
+                continue
             for sf_item in getattr(sub_resp, "files", []) or []:
                 if "dir" in str(getattr(sf_item, "type", "")).lower():
                     continue
