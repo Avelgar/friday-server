@@ -329,8 +329,14 @@ async def _observe_interaction(
                     logged_steps += 1
 
                 if budget is not None:
-                    budget.update(getattr(interaction, "usage", None), None)
-                    if budget.would_exceed_next():
+                    budget.update(getattr(ev, "usage", None), getattr(ev, "step_usage", None))
+                    # На финальном model_output следующего витка уже нет — отменяем, только если 70K уже реально пробиты
+                    should_stop = (
+                        budget.cumulative > budget.limit
+                        if current_step_type == "model_output"
+                        else budget.would_exceed_next()
+                    )
+                    if should_stop:
                         budget.exceeded = True
                         logger.error(
                             f"🛑 [AG HARD LIMIT] Запуск {interaction_id} остановлен: потрачено "
