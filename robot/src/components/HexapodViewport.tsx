@@ -1,0 +1,1284 @@
+import React, { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  FramePhysicsSummary,
+  LEG_CONFIGS,
+  LegId,
+  ROBOT_GEOMETRY,
+  SimulationParams,
+  stepHexapodSimulation,
+} from '../simulation/hexapodPhysics';
+
+export type CameraPreset = 'iso' | 'side' | 'top' | 'leg';
+
+interface HexapodViewportProps {
+  params: SimulationParams;
+  selectedLeg: LegId;
+  onSelectLeg: (leg: LegId) => void;
+  cameraPreset: CameraPreset;
+  cameraPresetTrigger: number;
+  stepTrigger: number;
+  onPhysicsUpdate: (summary: FramePhysicsSummary) => void;
+}
+
+// Pre-allocated math helpers (Zero-GC in animation loop)
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _vDir = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _up = new THREE.Vector3(0, 1, 0);
+const _camTargetPos = new THREE.Vector3();
+const _camTargetLook = new THREE.Vector3();
+const _colorSafe = new THREE.Color(0x10b981);
+const _colorCaution = new THREE.Color(0xf59e0b);
+const _colorOverload = new THREE.Color(0xef4444);
+const _colorSwing = new THREE.Color(0x38bdf8);
+
+function createMetricGridTexture(maxAniso: number): THREE.CanvasTexture {
+  const size = 1024;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#0e1522';
+  ctx.fillRect(0, 0, size, size);
+
+  // Tile represents 100mm x 100mm (10cm x 10cm)
+  // Minor 10mm grid
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+  ctx.lineWidth = 1.5;
+  const step10 = size / 10;
+  for (let i = 0; i <= 10; i++) {
+    const p = i * step10;
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, size);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(0, p);
+    ctx.lineTo(size, p);
+    ctx.stroke();
+  }
+
+  // Mid 50mm lines
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(size / 2, 0);
+  ctx.lineTo(size / 2, size);
+  ctx.moveTo(0, size / 2);
+  ctx.lineTo(size, size / 2);
+  ctx.stroke();
+
+  // Major 100mm border
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.24)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(24, 24); // 2400mm x 2400mm floor
+  tex.anisotropy = maxAniso;
+  return tex;
+}
+
+function createContactShadowTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 12, size / 2, size / 2, size / 2);
+  grad.addColorStop(0, 'rgba(2, 6, 14, 0.72)');
+  grad.addColorStop(0.55, 'rgba(2, 6, 14, 0.35)');
+  grad.addColorStop(1, 'rgba(2, 6, 14, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createElectronicsGroup(): { group: THREE.Group; batteryMesh: THREE.Group } {
+  const group = new THREE.Group();
+
+  // Raspberry Pi 3B+ (85 x 56 mm) on body_bottom (centered around X=8.5, Z=0, Y=5.5)
+  const rpiMat = new THREE.MeshStandardMaterial({ color: 0x156c3b, roughness: 0.45, metalness: 0.15 });
+  const metalMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.85 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6, metalness: 0.2 });
+
+  const rpiBoard = new THREE.Mesh(new THREE.BoxGeometry(85, 1.6, 56), rpiMat);
+  rpiBoard.position.set(8.5, 6.5, 0);
+  group.add(rpiBoard);
+
+  // Ethernet + USB ports at rear (-X)
+  const usb1 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
+  usb1.position.set(-25, 14.5, -16);
+  const usb2 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
+  usb2.position.set(-25, 14.5, 1);
+  const eth = new THREE.Mesh(new THREE.BoxGeometry(21, 13.5, 16), metalMat);
+  eth.position.set(-23, 14, 18);
+  const cpu = new THREE.Mesh(new THREE.BoxGeometry(14, 5, 14), darkMat);
+  cpu.position.set(12, 9.8, 0);
+  group.add(usb1, usb2, eth, cpu);
+
+  // 2x PCA9685 boards (62.5 x 25.4 mm) left & right
+  const pcaMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.42, metalness: 0.18 });
+  const termMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.5, metalness: 0.1 });
+  for (const side of [-1, 1]) {
+    const pca = new THREE.Mesh(new THREE.BoxGeometry(62.5, 1.6, 25.4), pcaMat);
+    pca.position.set(0, 6.5, side * 44);
+    const term = new THREE.Mesh(new THREE.BoxGeometry(10, 9, 11), termMat);
+    term.position.set(-22, 11.5, side * 44);
+    group.add(pca, term);
+  }
+
+  // Camera v1.3 at front bracket (X = 82)
+  const camPcb = new THREE.Mesh(new THREE.BoxGeometry(2, 24, 25), rpiMat);
+  camPcb.position.set(82, 21, 0);
+  const camLens = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 5, 16), darkMat);
+  camLens.rotation.z = Math.PI / 2;
+  camLens.position.set(85, 21, 0);
+  group.add(camPcb, camLens);
+
+  // Battery & DC-DC on body_top (Y relative to body_top)
+  const batteryMesh = new THREE.Group();
+  const batBody = new THREE.Mesh(
+    new THREE.BoxGeometry(92, 20, 34),
+    new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.45, metalness: 0.12 })
+  );
+  const batStrap = new THREE.Mesh(
+    new THREE.BoxGeometry(14, 21, 35.5),
+    new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.55, metalness: 0.05 })
+  );
+  const xt60 = new THREE.Mesh(
+    new THREE.BoxGeometry(14, 8, 15),
+    new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.4, metalness: 0.1 })
+  );
+  xt60.position.set(-53, 0, 0);
+  batteryMesh.add(batBody, batStrap, xt60);
+
+  return { group, batteryMesh };
+}
+
+function createMG90SServo(sharedMats: {
+  caseMat: THREE.Material;
+  capMat: THREE.Material;
+  metalMat: THREE.Material;
+  brassMat: THREE.Material;
+  hornMat: THREE.Material;
+  wireBrown: THREE.Material;
+  wireRed: THREE.Material;
+  wireOrange: THREE.Material;
+}): THREE.Group {
+  // Local MG90S coordinates:
+  // - Origin (0, 0, 0) = center of 22.8 x 12.2mm main casing, bottom at Y = -11.0, mounting ears at Y = +6.5..+8.9
+  // - +Y = output shaft direction (top of servo)
+  // - +X = shaft end (+5.5mm offset from center), -X = wire exit end
+  const servo = new THREE.Group();
+
+  // Lower main body (22.6 x 17.5 x 12.0 mm)
+  const lowerBody = new THREE.Mesh(
+    new THREE.BoxGeometry(22.6, 17.5, 12.0),
+    sharedMats.caseMat
+  );
+  lowerBody.position.set(0, -2.25, 0);
+  servo.add(lowerBody);
+
+  // Mounting ears flange (32.4 x 2.4 x 12.0 mm) resting on housing lip
+  const ears = new THREE.Mesh(
+    new THREE.BoxGeometry(32.4, 2.4, 12.0),
+    sharedMats.caseMat
+  );
+  ears.position.set(0, 7.7, 0);
+  servo.add(ears);
+
+  // Two M2 silver mounting screws on ears (27.8mm spacing matching STL holes)
+  const screwGeo = new THREE.CylinderGeometry(1.05, 1.05, 3.0, 10);
+  for (const sx of [-13.95, 13.95]) {
+    const screw = new THREE.Mesh(screwGeo, sharedMats.metalMat);
+    screw.position.set(sx, 8.1, 0);
+    servo.add(screw);
+  }
+
+  // Upper gearbox housing (22.6 x 4.2 x 12.0 mm)
+  const upperCap = new THREE.Mesh(
+    new THREE.BoxGeometry(22.6, 4.2, 12.0),
+    sharedMats.capMat
+  );
+  upperCap.position.set(0, 11.0, 0);
+  servo.add(upperCap);
+
+  // Primary gear dome (Ø11.6 x 3.8 mm) + secondary pinion bump (Ø5.6 x 3.4 mm)
+  const gearDome = new THREE.Mesh(
+    new THREE.CylinderGeometry(5.8, 5.8, 3.8, 20),
+    sharedMats.capMat
+  );
+  gearDome.position.set(5.5, 14.8, 0);
+  const pinionBump = new THREE.Mesh(
+    new THREE.CylinderGeometry(2.8, 2.8, 3.4, 14),
+    sharedMats.capMat
+  );
+  pinionBump.position.set(0.2, 14.5, 0);
+  servo.add(gearDome, pinionBump);
+
+  // Brass spline shaft (Ø4.8 x 4.6 mm -> reaches Y=+20.7 into mating horn hub)
+  const shaft = new THREE.Mesh(
+    new THREE.CylinderGeometry(2.4, 2.4, 4.6, 16),
+    sharedMats.brassMat
+  );
+  shaft.position.set(5.5, 18.4, 0);
+  servo.add(shaft);
+
+  // 3-wire ribbon stub exiting bottom wire notch (-X end)
+  const wireGeo = new THREE.BoxGeometry(5.0, 1.1, 1.1);
+  const w1 = new THREE.Mesh(wireGeo, sharedMats.wireBrown);
+  w1.position.set(-12.5, -8.5, -1.2);
+  const w2 = new THREE.Mesh(wireGeo, sharedMats.wireRed);
+  w2.position.set(-12.5, -8.5, 0);
+  const w3 = new THREE.Mesh(wireGeo, sharedMats.wireOrange);
+  w3.position.set(-12.5, -8.5, 1.2);
+  servo.add(w1, w2, w3);
+
+  return servo;
+}
+
+function createMG90SHorn(sharedMats: {
+  metalMat: THREE.Material;
+  hornMat: THREE.Material;
+}): THREE.Group {
+  // Horn centered on spline hub (0, 0, 0), arm pointing toward +X, normal along +Y
+  const horn = new THREE.Group();
+
+  const hornHub = new THREE.Mesh(
+    new THREE.CylinderGeometry(3.7, 3.7, 1.8, 16),
+    sharedMats.hornMat
+  );
+  // Tapered-look single-arm horn extending +X (from hub center to +14.5mm)
+  const hornArm = new THREE.Mesh(
+    new THREE.BoxGeometry(14.5, 1.5, 4.0),
+    sharedMats.hornMat
+  );
+  hornArm.position.set(7.25, 0, 0);
+
+  const hornTip = new THREE.Mesh(
+    new THREE.CylinderGeometry(2.0, 2.0, 1.5, 12),
+    sharedMats.hornMat
+  );
+  hornTip.position.set(14.5, 0, 0);
+
+  const hornScrew = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.1, 1.1, 0.9, 10),
+    sharedMats.metalMat
+  );
+  hornScrew.position.set(0, 1.0, 0);
+
+  horn.add(hornHub, hornArm, hornTip, hornScrew);
+  return horn;
+}
+
+interface LegRig {
+  id: LegId;
+  coxaRoot: THREE.Group;
+  femurRoot: THREE.Group;
+  footRoot: THREE.Group;
+  femurTorqueRing: THREE.Mesh;
+  footContactRing: THREE.Mesh;
+  leverLine: THREE.Line;
+  dropLine: THREE.Line;
+  forceArrow: THREE.Group;
+  forceShaft: THREE.Mesh;
+  forceCone: THREE.Mesh;
+  coxaMat: THREE.MeshStandardMaterial;
+  femurMat: THREE.MeshStandardMaterial;
+  footMat: THREE.MeshStandardMaterial;
+}
+
+export const HexapodViewport: React.FC<HexapodViewportProps> = ({
+  params,
+  selectedLeg,
+  onSelectLeg,
+  cameraPreset,
+  cameraPresetTrigger,
+  stepTrigger,
+  onPhysicsUpdate,
+}) => {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const paramsRef = useRef(params);
+  paramsRef.current = params;
+
+  const selectedLegRef = useRef(selectedLeg);
+  selectedLegRef.current = selectedLeg;
+
+  const onSelectLegRef = useRef(onSelectLeg);
+  onSelectLegRef.current = onSelectLeg;
+
+  const onPhysicsUpdateRef = useRef(onPhysicsUpdate);
+  onPhysicsUpdateRef.current = onPhysicsUpdate;
+
+  const cameraActionRef = useRef<{ preset: CameraPreset; active: boolean }>({
+    preset: 'iso',
+    active: false,
+  });
+
+  const cycleTimeRef = useRef(0);
+  const [loadProgress, setLoadProgress] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [contextLost, setContextLost] = useState(false);
+
+  // Trigger smooth camera transition when preset button pressed
+  useEffect(() => {
+    if (cameraPresetTrigger > 0) {
+      cameraActionRef.current = { preset: cameraPreset, active: true };
+    }
+  }, [cameraPreset, cameraPresetTrigger]);
+
+  // Step-by-step advance when paused
+  useEffect(() => {
+    if (stepTrigger > 0) {
+      cycleTimeRef.current = (cycleTimeRef.current + 1 / 12) % 1;
+    }
+  }, [stepTrigger]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    // 1. Software WebGL detection
+    const isSoftwareGl = (() => {
+      const probe = document.createElement('canvas').getContext('webgl2');
+      if (!probe) return true;
+      const ext = probe.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+      const gpu = String(probe.getParameter(param));
+      probe.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+
+    // 2. Scene, Camera, Renderer
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b1018);
+    scene.fog = new THREE.FogExp2(0x0b1018, 0.00055);
+
+    const width = container.clientWidth || window.innerWidth;
+    const height = container.clientHeight || window.innerHeight;
+
+    const camera = new THREE.PerspectiveCamera(42, width / height, 2, 4500);
+    camera.position.set(275, 205, 275);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      setContextLost(true);
+    };
+    const handleContextRestored = () => {
+      setContextLost(false);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+    // 3. Studio Environment & Three-Point Lighting
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 0.65);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xfff3dc, 1.85);
+    keyLight.position.set(240, 420, 220);
+    keyLight.castShadow = !isSoftwareGl;
+    keyLight.shadow.mapSize.width = 2048;
+    keyLight.shadow.mapSize.height = 2048;
+    keyLight.shadow.camera.near = 50;
+    keyLight.shadow.camera.far = 1100;
+    const d = 260;
+    keyLight.shadow.camera.left = -d;
+    keyLight.shadow.camera.right = d;
+    keyLight.shadow.camera.top = d;
+    keyLight.shadow.camera.bottom = -d;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.02;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.85);
+    rimLight.position.set(-280, 180, -240);
+    scene.add(rimLight);
+
+    // 4. Calibrated Metric Floor & Contact Shadow
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const floorTex = createMetricGridTexture(maxAniso);
+    const floorGeo = new THREE.PlaneGeometry(2400, 2400);
+    const floorMat = new THREE.MeshStandardMaterial({
+      map: floorTex,
+      roughness: 0.82,
+      metalness: 0.08,
+    });
+    const floor = new THREE.Mesh(floorGeo, floorMat);
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = !isSoftwareGl;
+    scene.add(floor);
+
+    const shadowTex = createContactShadowTexture();
+    const contactShadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(340, 340),
+      new THREE.MeshBasicMaterial({
+        map: shadowTex,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.65,
+      })
+    );
+    contactShadow.rotation.x = -Math.PI / 2;
+    contactShadow.position.y = 0.25;
+    scene.add(contactShadow);
+
+    // 5. OrbitControls
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 52, 0);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.07;
+    controls.minDistance = 110;
+    controls.maxDistance = 950;
+    controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    controls.update();
+
+    const cancelAutoCam = () => {
+      cameraActionRef.current.active = false;
+    };
+    controls.addEventListener('start', cancelAutoCam);
+
+    // 6. Robot Hierarchy + Physics Overlays
+    const robotRoot = new THREE.Group();
+    scene.add(robotRoot);
+
+    const bodyGroup = new THREE.Group();
+    robotRoot.add(bodyGroup);
+
+    const topDeckGroup = new THREE.Group();
+    bodyGroup.add(topDeckGroup);
+
+    const pillarsGroup = new THREE.Group();
+    bodyGroup.add(pillarsGroup);
+
+    const { group: electronicsGroup, batteryMesh } = createElectronicsGroup();
+    bodyGroup.add(electronicsGroup);
+    topDeckGroup.add(batteryMesh);
+
+    // DC-DC board on body_top
+    const dcdcMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(64, 10, 30),
+      new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.45, metalness: 0.2 })
+    );
+    dcdcMesh.position.set(25, 13.5, -22);
+    topDeckGroup.add(dcdcMesh);
+
+    // Physics Overlay Group (world space)
+    const overlayGroup = new THREE.Group();
+    scene.add(overlayGroup);
+
+    // Support polygon mesh + outline
+    const supportPolyLineGeo = new THREE.BufferGeometry();
+    const supportPolyPositions = new Float32Array(7 * 3);
+    supportPolyLineGeo.setAttribute('position', new THREE.BufferAttribute(supportPolyPositions, 3));
+    const supportPolyLine = new THREE.Line(
+      supportPolyLineGeo,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 })
+    );
+    supportPolyLine.frustumCulled = false;
+    overlayGroup.add(supportPolyLine);
+
+    const supportFillGeo = new THREE.BufferGeometry();
+    const supportFillPositions = new Float32Array(6 * 3 * 3); // up to 6 triangles fan
+    supportFillGeo.setAttribute('position', new THREE.BufferAttribute(supportFillPositions, 3));
+    const supportFillMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.14,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const supportFillMesh = new THREE.Mesh(supportFillGeo, supportFillMat);
+    supportFillMesh.frustumCulled = false;
+    overlayGroup.add(supportFillMesh);
+
+    // CoM marker & plumb line
+    const comSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(5.5, 18, 18),
+      new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        emissive: 0xd97706,
+        emissiveIntensity: 0.6,
+        roughness: 0.3,
+      })
+    );
+    const comFloorDisc = new THREE.Mesh(
+      new THREE.RingGeometry(4.5, 8.5, 24),
+      new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide })
+    );
+    comFloorDisc.rotation.x = -Math.PI / 2;
+    comFloorDisc.position.y = 0.8;
+
+    const comPlumbPositions = new Float32Array(6);
+    const comPlumbGeo = new THREE.BufferGeometry();
+    comPlumbGeo.setAttribute('position', new THREE.BufferAttribute(comPlumbPositions, 3));
+    const comPlumbLine = new THREE.Line(
+      comPlumbGeo,
+      new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.75 })
+    );
+    overlayGroup.add(comSphere, comFloorDisc, comPlumbLine);
+
+    // Build shared realistic MG90S materials
+    const servoSharedMats = {
+      caseMat: new THREE.MeshStandardMaterial({
+        color: 0x1d4ed8,
+        roughness: 0.38,
+        metalness: 0.14,
+      }),
+      capMat: new THREE.MeshStandardMaterial({
+        color: 0x1e40af,
+        roughness: 0.34,
+        metalness: 0.18,
+      }),
+      metalMat: new THREE.MeshStandardMaterial({
+        color: 0xd1d5db,
+        roughness: 0.22,
+        metalness: 0.88,
+      }),
+      brassMat: new THREE.MeshStandardMaterial({
+        color: 0xd97706,
+        roughness: 0.28,
+        metalness: 0.85,
+      }),
+      hornMat: new THREE.MeshStandardMaterial({
+        color: 0xf1f5f9,
+        roughness: 0.45,
+        metalness: 0.05,
+      }),
+      wireBrown: new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 }),
+      wireRed: new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.7 }),
+      wireOrange: new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.7 }),
+    };
+
+    // Build per-leg rigs
+    const legRigs: Record<LegId, LegRig> = {} as never;
+    const interactiveMeshes: THREE.Object3D[] = [];
+    // Exact femur alignment between proximal shaft (-9.535, +9.77) and distal shaft (-40.06, -4.45)
+    const femurAngleAlign = Math.PI - Math.atan2(14.22, 30.525);
+    const ca = Math.cos(femurAngleAlign);
+    const sa = Math.sin(femurAngleAlign);
+
+    for (const cfg of LEG_CONFIGS) {
+      const coxaRoot = new THREE.Group();
+      coxaRoot.position.set(cfg.mountX, ROBOT_GEOMETRY.coxaMidY, cfg.mountZ);
+      coxaRoot.rotation.y = cfg.baseYaw;
+      bodyGroup.add(coxaRoot);
+
+      const femurRoot = new THREE.Group();
+      femurRoot.position.set(ROBOT_GEOMETRY.coxaLengthMm, ROBOT_GEOMETRY.coxaFemurOffsetY, 0);
+      coxaRoot.add(femurRoot);
+
+      const footRoot = new THREE.Group();
+      footRoot.position.set(ROBOT_GEOMETRY.femurLengthMm, 0, 0);
+      femurRoot.add(footRoot);
+
+      // 1) Coxa MG90S servo seated on coxa screw holes (X_raw=-18.41 center, shaft at X_raw=-23.91 -> (0,0) in coxaRoot)
+      // Y=+4.1 seats ears on +11.26 coxa rim and inserts brass spline into body_top horn pocket (Y=46.5..49.0 world)
+      const coxaServo = createMG90SServo(servoSharedMats);
+      coxaServo.position.set(5.5, 4.1, 0);
+      coxaServo.rotation.y = Math.PI;
+      coxaRoot.add(coxaServo);
+
+      // White horn seated inside body_top's radial inward horn slot (moves with topDeckGroup in exploded view)
+      const coxaHorn = createMG90SHorn(servoSharedMats);
+      coxaHorn.position.set(cfg.mountX, 4.65, cfg.mountZ);
+      coxaHorn.rotation.y = cfg.baseYaw + Math.PI;
+      topDeckGroup.add(coxaHorn);
+
+      // 2) Femur Proximal MG90S: shaft at (0, 0, +Z), center offset -5.5 along raw +X
+      const femurServo1 = createMG90SServo(servoSharedMats);
+      femurServo1.position.set(-5.5 * ca, -5.5 * sa, 3.6);
+      femurServo1.rotation.order = 'ZYX';
+      femurServo1.rotation.x = Math.PI / 2;
+      femurServo1.rotation.z = femurAngleAlign;
+      femurRoot.add(femurServo1);
+
+      // Femur-1 white horn seated inside coxa.stl +Z arch slot (arm points -X toward body)
+      const femur1Horn = createMG90SHorn(servoSharedMats);
+      femur1Horn.position.set(ROBOT_GEOMETRY.coxaLengthMm, 0, 23.2);
+      femur1Horn.rotation.order = 'ZYX';
+      femur1Horn.rotation.x = Math.PI / 2;
+      femur1Horn.rotation.z = Math.PI;
+      coxaRoot.add(femur1Horn);
+
+      // 3) Femur Distal MG90S: shaft at (femurLengthMm, 0, +Z), center offset +5.5 along raw +X
+      const femurServo2 = createMG90SServo(servoSharedMats);
+      femurServo2.position.set(ROBOT_GEOMETRY.femurLengthMm + 5.5 * ca, 5.5 * sa, 3.6);
+      femurServo2.rotation.order = 'ZYX';
+      femurServo2.rotation.x = Math.PI / 2;
+      femurServo2.rotation.z = femurAngleAlign + Math.PI;
+      femurRoot.add(femurServo2);
+
+      // Femur-2 white horn seated inside mirrored foot.stl +Z arch slot (arm points +X toward foot tip)
+      const femur2Horn = createMG90SHorn(servoSharedMats);
+      femur2Horn.position.set(0, 0, 23.2);
+      femur2Horn.rotation.order = 'ZYX';
+      femur2Horn.rotation.x = Math.PI / 2;
+      femur2Horn.rotation.z = 0;
+      footRoot.add(femur2Horn);
+
+      // Torque indicator ring just outside coxa arch around femur servo axis
+      const torqueRingGeo = new THREE.TorusGeometry(10.5, 1.5, 10, 24);
+      const torqueRingMat = new THREE.MeshBasicMaterial({ color: 0x10b981 });
+      const femurTorqueRing = new THREE.Mesh(torqueRingGeo, torqueRingMat);
+      femurTorqueRing.position.set(0, 0, 26.5);
+      femurRoot.add(femurTorqueRing);
+
+      // Floor contact pad ring under foot
+      const footContactRing = new THREE.Mesh(
+        new THREE.RingGeometry(4.5, 7.5, 24),
+        new THREE.MeshBasicMaterial({
+          color: 0x10b981,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.85,
+        })
+      );
+      footContactRing.rotation.x = -Math.PI / 2;
+      footContactRing.position.y = 0.6;
+      overlayGroup.add(footContactRing);
+
+      // Horizontal lever arm L_gor line on floor + vertical drop line from femur joint
+      const leverGeo = new THREE.BufferGeometry();
+      leverGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+      const leverLine = new THREE.Line(
+        leverGeo,
+        new THREE.LineBasicMaterial({ color: 0x22d3ee })
+      );
+      leverLine.frustumCulled = false;
+
+      const dropGeo = new THREE.BufferGeometry();
+      dropGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+      const dropLine = new THREE.Line(
+        dropGeo,
+        new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.45 })
+      );
+      dropLine.frustumCulled = false;
+      overlayGroup.add(leverLine, dropLine);
+
+      // Ground reaction force vector arrow (upward)
+      const forceArrow = new THREE.Group();
+      const forceShaft = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.4, 1.4, 1, 10),
+        new THREE.MeshBasicMaterial({ color: 0x10b981 })
+      );
+      forceShaft.position.y = 0.5;
+      const forceCone = new THREE.Mesh(
+        new THREE.ConeGeometry(3.6, 8, 12),
+        new THREE.MeshBasicMaterial({ color: 0x10b981 })
+      );
+      forceArrow.add(forceShaft, forceCone);
+      overlayGroup.add(forceArrow);
+
+      const coxaMat = new THREE.MeshStandardMaterial({
+        color: 0x334155,
+        roughness: 0.5,
+        metalness: 0.16,
+      });
+      const femurMat = new THREE.MeshStandardMaterial({
+        color: 0x475569,
+        roughness: 0.46,
+        metalness: 0.18,
+      });
+      const footMat = new THREE.MeshStandardMaterial({
+        color: 0x1e293b,
+        roughness: 0.55,
+        metalness: 0.14,
+      });
+
+      legRigs[cfg.id] = {
+        id: cfg.id,
+        coxaRoot,
+        femurRoot,
+        footRoot,
+        femurTorqueRing,
+        footContactRing,
+        leverLine,
+        dropLine,
+        forceArrow,
+        forceShaft,
+        forceCone,
+        coxaMat,
+        femurMat,
+        footMat,
+      };
+    }
+
+    // 7. Load Real STL Models from <BASE_URL>models/*.stl
+    // BASE_URL = '/robot/' в проде (vite.config.ts), модели лежат в public/models/.
+    const manager = new THREE.LoadingManager();
+    manager.onProgress = (_url, loaded, total) => {
+      setLoadProgress(Math.round((loaded / Math.max(total, 1)) * 100));
+    };
+    manager.onError = (url) => {
+      setLoadError(`Ошибка загрузки 3D-модели: ${url}`);
+    };
+
+    const stlLoader = new STLLoader(manager);
+    const loadSTL = (path: string) =>
+      new Promise<THREE.BufferGeometry>((resolve, reject) => {
+        stlLoader.load(path, resolve, undefined, reject);
+      });
+
+    const disposableGeometries: THREE.BufferGeometry[] = [];
+    const disposableMaterials: THREE.Material[] = [];
+
+    const bodyBottomMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.58,
+      metalness: 0.14,
+    });
+    const bodyTopMat = new THREE.MeshStandardMaterial({
+      color: 0x263244,
+      roughness: 0.52,
+      metalness: 0.16,
+    });
+    const pillarMat = new THREE.MeshStandardMaterial({
+      color: 0xd97706,
+      roughness: 0.36,
+      metalness: 0.42,
+    });
+    const spacerMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.3,
+      metalness: 0.65,
+    });
+    disposableMaterials.push(bodyBottomMat, bodyTopMat, pillarMat, spacerMat);
+
+    let disposed = false;
+
+    const modelUrl = (name: string) => `${import.meta.env.BASE_URL}models/${name}`;
+    Promise.all([
+      loadSTL(modelUrl('body_bottom.stl')),
+      loadSTL(modelUrl('body_top.stl')),
+      loadSTL(modelUrl('body_pillar.stl')),
+      loadSTL(modelUrl('coxa.stl')),
+      loadSTL(modelUrl('femur_v2.stl')),
+      loadSTL(modelUrl('foot.stl')),
+      loadSTL(modelUrl('spacer_6mm.stl')),
+      loadSTL(modelUrl('spacer_7mm.stl')),
+    ])
+      .then(([bbGeo, btGeo, pillarGeo, coxaGeo, femurGeo, footGeo, spacerGeo, spacer7Geo]) => {
+        if (disposed) return;
+
+        // Body bottom: rotate CAD Z-up -> Three.js Y-up
+        bbGeo.rotateX(-Math.PI / 2);
+        bbGeo.computeVertexNormals();
+        const bbMesh = new THREE.Mesh(bbGeo, bodyBottomMat);
+        bbMesh.castShadow = !isSoftwareGl;
+        bbMesh.receiveShadow = !isSoftwareGl;
+        bodyGroup.add(bbMesh);
+
+        // Body top: rotate CAD Z-up -> Three.js Y-up
+        btGeo.rotateX(-Math.PI / 2);
+        btGeo.computeVertexNormals();
+        const btMesh = new THREE.Mesh(btGeo, bodyTopMat);
+        btMesh.castShadow = !isSoftwareGl;
+        btMesh.receiveShadow = !isSoftwareGl;
+        topDeckGroup.add(btMesh);
+
+        // Body pillar: stand upright (local X [0..39.7] -> +Y)
+        pillarGeo.rotateZ(Math.PI / 2);
+        pillarGeo.translate(0, 0, -8); // center Z=16mm -> [-8..8]
+        pillarGeo.computeVertexNormals();
+        const pillarCoords: [number, number, number][] = [
+          [55.6, -34.4, 0],
+          [55.6, 34.4, Math.PI],
+          [-55.6, -34.4, 0],
+          [-55.6, 34.4, Math.PI],
+        ];
+        for (const [px, pz, rotY] of pillarCoords) {
+          const pMesh = new THREE.Mesh(pillarGeo, pillarMat);
+          pMesh.position.set(px, ROBOT_GEOMETRY.bodyBottomThicknessMm, pz);
+          pMesh.rotation.y = rotY;
+          pMesh.castShadow = !isSoftwareGl;
+          pillarsGroup.add(pMesh);
+        }
+
+        // Coxa: Z-up CAD -> Y-up Three.js!
+        // Put true MG90S vertical shaft (-23.91, 0.0, 11.26) at (0,0,0) so servo_box sits centered under bearing
+        // and the outer arch (X=33 -> +56.91mm) straddles femur_v2!
+        coxaGeo.translate(23.91, 0, -11.26);
+        coxaGeo.rotateX(-Math.PI / 2);
+        coxaGeo.computeVertexNormals();
+
+        // Femur_v2: align true proximal shaft (-9.535, +9.77, 11.28) -> (0,0,0) and distal shaft -> (+33.675, 0, 0)
+        femurGeo.translate(9.535, -9.77, -11.28);
+        femurGeo.rotateZ(femurAngleAlign);
+        femurGeo.computeVertexNormals();
+
+        // Foot: center arch pivot (-33, 0, 11.25) -> (0,0,0), rotateX(+PI/2) so tip points -Y,
+        // then mirror horizontally across Z so the horn slot faces +Z (matching femurServo2)
+        footGeo.translate(33.0, 0, -11.25);
+        footGeo.rotateX(Math.PI / 2);
+        footGeo.scale(1, 1, -1);
+        const footPos = footGeo.getAttribute('position');
+        for (let i = 0; i < footPos.count; i += 3) {
+          const x1 = footPos.getX(i + 1);
+          const y1 = footPos.getY(i + 1);
+          const z1 = footPos.getZ(i + 1);
+          footPos.setXYZ(i + 1, footPos.getX(i + 2), footPos.getY(i + 2), footPos.getZ(i + 2));
+          footPos.setXYZ(i + 2, x1, y1, z1);
+        }
+        footPos.needsUpdate = true;
+        footGeo.computeVertexNormals();
+
+        // Spacer 6mm: cylinder axis is already Z=[0..6mm], matching transverse joint axis Z
+        spacerGeo.computeVertexNormals();
+
+        // Spacer 7mm: rotate vertical so Z=[0..7mm] -> Y=[0..7mm] under each coxa servo box
+        spacer7Geo.rotateX(-Math.PI / 2);
+        spacer7Geo.computeVertexNormals();
+
+        disposableGeometries.push(
+          bbGeo,
+          btGeo,
+          pillarGeo,
+          coxaGeo,
+          femurGeo,
+          footGeo,
+          spacerGeo,
+          spacer7Geo
+        );
+
+        disposableMaterials.push(...Object.values(servoSharedMats));
+        for (const cfg of LEG_CONFIGS) {
+          const rig = legRigs[cfg.id];
+          disposableMaterials.push(rig.coxaMat, rig.femurMat, rig.footMat);
+
+          // Vertical 7mm spacer between body_bottom boss (Y=5.5mm) and coxa bottom (Y=13.04mm)
+          const coxaBottomSpacer = new THREE.Mesh(spacer7Geo, spacerMat);
+          coxaBottomSpacer.position.set(
+            cfg.mountX,
+            ROBOT_GEOMETRY.bodyBottomBossTopMm + 0.25,
+            cfg.mountZ
+          );
+          coxaBottomSpacer.castShadow = !isSoftwareGl;
+          bodyGroup.add(coxaBottomSpacer);
+
+          const cMesh = new THREE.Mesh(coxaGeo, rig.coxaMat);
+          cMesh.castShadow = !isSoftwareGl;
+          cMesh.receiveShadow = !isSoftwareGl;
+          cMesh.userData.legId = cfg.id;
+          rig.coxaRoot.add(cMesh);
+          interactiveMeshes.push(cMesh);
+
+          const fMesh = new THREE.Mesh(femurGeo, rig.femurMat);
+          fMesh.castShadow = !isSoftwareGl;
+          fMesh.receiveShadow = !isSoftwareGl;
+          fMesh.userData.legId = cfg.id;
+          rig.femurRoot.add(fMesh);
+          interactiveMeshes.push(fMesh);
+
+          const tMesh = new THREE.Mesh(footGeo, rig.footMat);
+          tMesh.castShadow = !isSoftwareGl;
+          tMesh.receiveShadow = !isSoftwareGl;
+          tMesh.userData.legId = cfg.id;
+          rig.footRoot.add(tMesh);
+          interactiveMeshes.push(tMesh);
+
+          // 6mm spacers on the -Z bearing sides (femur inside foot arch & inside coxa arch)
+          const s2 = new THREE.Mesh(spacerGeo, spacerMat);
+          s2.position.set(0, 0, -17.3);
+          rig.footRoot.add(s2);
+
+          const cs2 = new THREE.Mesh(spacerGeo, spacerMat);
+          cs2.position.set(0, 0, -17.3);
+          rig.femurRoot.add(cs2);
+        }
+
+        if (!isSoftwareGl) {
+          renderer.compile(scene, camera);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load STL models:', err);
+        setLoadError('Не удалось загрузить STL-модели из /models/.');
+      });
+
+    // 8. Click Raycasting to select any leg directly in 3D
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    let pointerDownPos = { x: 0, y: 0 };
+
+    const onPointerDown = (e: PointerEvent) => {
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+      if (dist > 6) return; // Ignore orbit drags
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(interactiveMeshes, false);
+      if (hits.length > 0) {
+        const hitLeg = hits[0].object.userData.legId as LegId | undefined;
+        if (hitLeg) {
+          onSelectLegRef.current(hitLeg);
+        }
+      }
+    };
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+    // 9. Resize handling
+    const handleResize = () => {
+      if (!container) return;
+      const w = container.clientWidth || window.innerWidth;
+      const h = container.clientHeight || window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    };
+    window.addEventListener('resize', handleResize);
+
+    // 10. Animation Loop with software WebGL pacing
+    let frameId = 0;
+    let lastTime = performance.now();
+    let lastHudEmit = 0;
+
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) return;
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
+
+    const tick = (now: number) => {
+      if (disposed) return;
+      const dt = Math.min((now - lastTime) / 1000, 0.1);
+      lastTime = now;
+
+      const curParams = paramsRef.current;
+
+      if (curParams.playing && curParams.gait !== 'static' && curParams.direction !== 'idle') {
+        cycleTimeRef.current = (cycleTimeRef.current + dt * curParams.speedHz) % 1;
+      }
+
+      // Compute physics & kinematics frame
+      const summary = stepHexapodSimulation(cycleTimeRef.current, curParams);
+
+      // Smoothly position body & exploded view
+      const explodeOffset = curParams.exploded * 56;
+      bodyGroup.position.set(0, curParams.bodyHeightMm + summary.bodyBobMm, 0);
+      bodyGroup.rotation.set(summary.bodyRollRad, 0, summary.bodyPitchRad);
+
+      topDeckGroup.position.y = ROBOT_GEOMETRY.bodyTopBaseY + explodeOffset;
+      pillarsGroup.position.y = explodeOffset * 0.45;
+      batteryMesh.position.set(curParams.comOffsetXMm * 0.8 - 10, 14, 15);
+
+      // Update CoM visual
+      comSphere.position.set(summary.comWorld[0], summary.comWorld[1], summary.comWorld[2]);
+      comFloorDisc.position.set(summary.comWorld[0], 0.8, summary.comWorld[2]);
+      (comSphere.material as THREE.MeshStandardMaterial).color.setHex(
+        summary.isStaticallyStable ? 0xf59e0b : 0xef4444
+      );
+      (comFloorDisc.material as THREE.MeshBasicMaterial).color.setHex(
+        summary.isStaticallyStable ? 0xf59e0b : 0xef4444
+      );
+
+      const cpArr = comPlumbGeo.attributes.position.array as Float32Array;
+      cpArr[0] = summary.comWorld[0];
+      cpArr[1] = summary.comWorld[1];
+      cpArr[2] = summary.comWorld[2];
+      cpArr[3] = summary.comWorld[0];
+      cpArr[4] = 0.8;
+      cpArr[5] = summary.comWorld[2];
+      comPlumbGeo.attributes.position.needsUpdate = true;
+      comSphere.visible = curParams.showSupportPolygon;
+      comFloorDisc.visible = curParams.showSupportPolygon;
+      comPlumbLine.visible = curParams.showSupportPolygon;
+
+      // Update Support Polygon
+      const hull = summary.supportPolygon;
+      const showPoly = curParams.showSupportPolygon && hull.length >= 3;
+      supportPolyLine.visible = showPoly;
+      supportFillMesh.visible = showPoly;
+      if (showPoly) {
+        const lineArr = supportPolyLineGeo.attributes.position.array as Float32Array;
+        const count = Math.min(hull.length, 6);
+        for (let i = 0; i < count; i++) {
+          lineArr[i * 3] = hull[i][0];
+          lineArr[i * 3 + 1] = 0.9;
+          lineArr[i * 3 + 2] = hull[i][1];
+        }
+        lineArr[count * 3] = hull[0][0];
+        lineArr[count * 3 + 1] = 0.9;
+        lineArr[count * 3 + 2] = hull[0][1];
+        supportPolyLineGeo.setDrawRange(0, count + 1);
+        supportPolyLineGeo.attributes.position.needsUpdate = true;
+
+        const fillArr = supportFillGeo.attributes.position.array as Float32Array;
+        let triIdx = 0;
+        for (let i = 1; i < count - 1; i++) {
+          fillArr[triIdx++] = hull[0][0];
+          fillArr[triIdx++] = 0.7;
+          fillArr[triIdx++] = hull[0][1];
+
+          fillArr[triIdx++] = hull[i][0];
+          fillArr[triIdx++] = 0.7;
+          fillArr[triIdx++] = hull[i][1];
+
+          fillArr[triIdx++] = hull[i + 1][0];
+          fillArr[triIdx++] = 0.7;
+          fillArr[triIdx++] = hull[i + 1][1];
+        }
+        supportFillGeo.setDrawRange(0, (count - 2) * 3);
+        supportFillGeo.attributes.position.needsUpdate = true;
+        supportFillMat.color.setHex(summary.isStaticallyStable ? 0x38bdf8 : 0xef4444);
+        (supportPolyLine.material as THREE.LineBasicMaterial).color.setHex(
+          summary.isStaticallyStable ? 0x38bdf8 : 0xef4444
+        );
+      }
+
+      // Update each of the 6 legs + physics vectors
+      const curSelected = selectedLegRef.current;
+      for (const cfg of LEG_CONFIGS) {
+        const legState = summary.legs[cfg.id];
+        const rig = legRigs[cfg.id];
+
+        rig.coxaRoot.rotation.y = cfg.baseYaw + legState.coxaAngle;
+        rig.femurRoot.rotation.z = legState.femurAngle;
+        rig.footRoot.rotation.z = legState.tibiaAngle;
+
+        // Slight exploded separation along leg radial axis
+        rig.femurRoot.position.x = ROBOT_GEOMETRY.coxaLengthMm + curParams.exploded * 24;
+        rig.footRoot.position.x = ROBOT_GEOMETRY.femurLengthMm + curParams.exploded * 24;
+
+        // Color feedback for torque / selection
+        const targetColor =
+          legState.status === 'overload'
+            ? _colorOverload
+            : legState.status === 'caution'
+              ? _colorCaution
+              : _colorSafe;
+
+        (rig.femurTorqueRing.material as THREE.MeshBasicMaterial).color.copy(targetColor);
+        rig.femurTorqueRing.visible = curParams.showTorqueColors;
+
+        const isSel = cfg.id === curSelected;
+        if (curParams.showTorqueColors) {
+          rig.femurMat.emissive.copy(targetColor);
+          rig.femurMat.emissiveIntensity = legState.status === 'overload' ? 0.35 : isSel ? 0.22 : 0.1;
+          rig.coxaMat.emissive.setHex(isSel ? 0xf59e0b : 0x000000);
+          rig.coxaMat.emissiveIntensity = isSel ? 0.25 : 0;
+        } else {
+          rig.femurMat.emissive.setHex(isSel ? 0xf59e0b : 0x000000);
+          rig.femurMat.emissiveIntensity = isSel ? 0.25 : 0;
+          rig.coxaMat.emissive.setHex(isSel ? 0xf59e0b : 0x000000);
+          rig.coxaMat.emissiveIntensity = isSel ? 0.2 : 0;
+        }
+
+        // Contact ring on floor
+        rig.footContactRing.visible = legState.inStance && curParams.exploded < 0.05;
+        rig.footContactRing.position.set(
+          legState.footTipWorld[0],
+          0.6,
+          legState.footTipWorld[2]
+        );
+        (rig.footContactRing.material as THREE.MeshBasicMaterial).color.copy(
+          legState.inStance ? targetColor : _colorSwing
+        );
+
+        // Ground Reaction Force Arrow
+        const showForce =
+          curParams.showForceVectors && legState.inStance && legState.groundReactionGrams > 10 && curParams.exploded < 0.05;
+        rig.forceArrow.visible = showForce;
+        if (showForce) {
+          const arrowLen = Math.max(12, Math.min(85, legState.groundReactionGrams * 0.14));
+          rig.forceArrow.position.set(legState.footTipWorld[0], 0.8, legState.footTipWorld[2]);
+          rig.forceShaft.scale.set(1, arrowLen, 1);
+          rig.forceShaft.position.y = arrowLen * 0.5;
+          rig.forceCone.position.y = arrowLen + 3.5;
+          (rig.forceShaft.material as THREE.MeshBasicMaterial).color.copy(targetColor);
+          (rig.forceCone.material as THREE.MeshBasicMaterial).color.copy(targetColor);
+        }
+
+        // Horizontal Lever Arm L_gor visualization (femur axis projection -> foot tip)
+        const showLever = curParams.showLeverArms && curParams.exploded < 0.05;
+        rig.leverLine.visible = showLever;
+        rig.dropLine.visible = showLever;
+        if (showLever) {
+          const fx = legState.femurAxisWorld[0];
+          const fy = legState.femurAxisWorld[1] + curParams.bodyHeightMm * 0; // already world Y
+          const fz = legState.femurAxisWorld[2];
+          const tx = legState.footTipWorld[0];
+          const tz = legState.footTipWorld[2];
+
+          const lArr = rig.leverLine.geometry.attributes.position.array as Float32Array;
+          lArr[0] = fx;
+          lArr[1] = 1.6;
+          lArr[2] = fz;
+          lArr[3] = tx;
+          lArr[4] = 1.6;
+          lArr[5] = tz;
+          rig.leverLine.geometry.attributes.position.needsUpdate = true;
+          (rig.leverLine.material as THREE.LineBasicMaterial).color.setHex(
+            isSel ? 0xf59e0b : 0x22d3ee
+          );
+
+          const dArr = rig.dropLine.geometry.attributes.position.array as Float32Array;
+          dArr[0] = fx;
+          dArr[1] = fy;
+          dArr[2] = fz;
+          dArr[3] = fx;
+          dArr[4] = 1.6;
+          dArr[5] = fz;
+          rig.dropLine.geometry.attributes.position.needsUpdate = true;
+        }
+      }
+
+      // Smooth damped camera preset transitions
+      if (cameraActionRef.current.active) {
+        const p = cameraActionRef.current.preset;
+        if (p === 'iso') {
+          _camTargetPos.set(275, 205, 275);
+          _camTargetLook.set(0, 52, 0);
+        } else if (p === 'side') {
+          _camTargetPos.set(0, 92, 340);
+          _camTargetLook.set(0, 48, 0);
+        } else if (p === 'top') {
+          _camTargetPos.set(0, 430, 12);
+          _camTargetLook.set(0, 30, 0);
+        } else if (p === 'leg') {
+          const selCfg = LEG_CONFIGS.find((c) => c.id === curSelected) ?? LEG_CONFIGS[4];
+          const signZ = selCfg.mountZ >= 0 ? 1 : -1;
+          _camTargetPos.set(selCfg.mountX + 125, 115, selCfg.mountZ + signZ * 165);
+          _camTargetLook.set(selCfg.mountX + 20, 42, selCfg.mountZ + signZ * 35);
+        }
+
+        const k = 6;
+        const alpha = 1 - Math.exp(-k * dt);
+        camera.position.lerp(_camTargetPos, alpha);
+        controls.target.lerp(_camTargetLook, alpha);
+        if (
+          camera.position.distanceTo(_camTargetPos) < 1.2 &&
+          controls.target.distanceTo(_camTargetLook) < 0.8
+        ) {
+          cameraActionRef.current.active = false;
+        }
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+
+      // Throttle React telemetry callbacks (~15 Hz) so UI stays silky smooth
+      if (now - lastHudEmit > 66) {
+        lastHudEmit = now;
+        onPhysicsUpdateRef.current(summary);
+      }
+
+      if (isSoftwareGl) {
+        afterDraw(() => tick(performance.now()));
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (isSoftwareGl) {
+      frameId = window.setTimeout(() => tick(performance.now()), 16);
+    } else {
+      frameId = requestAnimationFrame(tick);
+    }
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      window.removeEventListener('resize', handleResize);
+      controls.removeEventListener('start', cancelAutoCam);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
+
+      controls.dispose();
+      floorTex.dispose();
+      shadowTex.dispose();
+      floorGeo.dispose();
+      floorMat.dispose();
+      supportPolyLineGeo.dispose();
+      supportFillGeo.dispose();
+      supportFillMat.dispose();
+      comPlumbGeo.dispose();
+      disposableGeometries.forEach((g) => g.dispose());
+      disposableMaterials.forEach((m) => m.dispose());
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+    };
+  }, []);
+
+  return (
+    <div className="relative w-full h-full bg-[#0b1018]">
+      <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+
+      {loadProgress < 100 && !loadError && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0b1018]/90 z-20">
+          <div className="flex flex-col items-center gap-3 px-6 py-4 rounded-xl bg-[#111927] border border-slate-800">
+            <div className="text-sm font-medium text-slate-200">
+              Загрузка 3D-моделей FridayRaspberry
+            </div>
+            <div className="w-56 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-amber-500 transition-all duration-150"
+                style={{ width: `${loadProgress}%` }}
+              />
+            </div>
+            <div className="text-xs font-mono-num text-slate-400">{loadProgress}%</div>
+          </div>
+        </div>
+      )}
+
+      {(loadError || contextLost) && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[#0b1018]/95 z-30 p-6">
+          <div className="max-w-md px-5 py-4 rounded-xl bg-[#111927] border border-red-900/60 text-sm text-red-200">
+            {loadError || 'Контекст WebGL был потерян. Попробуйте обновить страницу.'}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
