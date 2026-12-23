@@ -4,6 +4,75 @@ import jwt
 from app.config.settings import JWT_SECRET
 from app.database.connection import get_db_connection
 
+# --- Страница робота (/robot/) ---------------------------------------------
+# Фронт симулятора гексапода живёт в robot/ (исходники + собранный dist/),
+# HTTP-сервер отдаёт его под префиксом /robot/. Путь к dist/ считаем от этого
+# файла (repo_root/robot/dist), а не от CWD/хардкода /opt/friday: так роут
+# работает и в любом другом месте деплоя, и в локальной проверке из репозитория.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROBOT_DIST_DIR = os.path.join(_REPO_ROOT, 'robot', 'dist')
+
+_ROBOT_CONTENT_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.stl': 'model/stl',
+    '.json': 'application/json; charset=utf-8',
+    '.map': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.wasm': 'application/wasm',
+    '.ico': 'image/x-icon',
+}
+
+def _serve_robot(self, path):
+    """Отдать собранный фронт из robot/dist/ для URL под /robot/."""
+    dist_root = os.path.abspath(ROBOT_DIST_DIR)
+    if not os.path.isdir(dist_root):
+        body = ('Страница робота не собрана: выполните `npm install && npm run build` '
+                'в папке robot/ (рядом с сервером).').encode('utf-8')
+        self.send_response(503)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return
+
+    rel_path = urllib.parse.unquote(path[len('/robot'):]).strip('/')
+    target = os.path.abspath(os.path.join(dist_root, rel_path)) if rel_path else dist_root
+
+    # Защита от выхода за dist/ (../ и т.п.), как в /uploads/ ниже.
+    if target != dist_root and not target.startswith(dist_root + os.sep):
+        self.send_error(404, "File Not Found")
+        return
+    if os.path.isdir(target):
+        target = os.path.join(target, 'index.html')
+    if not os.path.isfile(target):
+        # Расширение в запросе есть — это отсутствующий ассет, отдаём честный 404.
+        # Без расширения — SPA-роут/главная страница, отдаём index.html.
+        if rel_path and '.' in os.path.basename(rel_path):
+            self.send_error(404, "File Not Found")
+            return
+        target = os.path.join(dist_root, 'index.html')
+        if not os.path.isfile(target):
+            self.send_error(404, "File Not Found")
+            return
+
+    content_type = _ROBOT_CONTENT_TYPES.get(os.path.splitext(target)[1].lower(), 'application/octet-stream')
+    try:
+        with open(target, 'rb') as f:
+            content = f.read()
+    except OSError:
+        self.send_error(404, "File Not Found")
+        return
+    self.send_response(200)
+    self.send_header('Content-Type', content_type)
+    self.send_header('Content-Length', str(len(content)))
+    self.end_headers()
+    self.wfile.write(content)
+
 def do_GET(self):
     parsed_path = urllib.parse.urlparse(self.path)
     path = parsed_path.path
@@ -24,6 +93,8 @@ def do_GET(self):
     elif path == '/legal-content/cookie-policy': self.serve_file('assets/documents/3_Политика_использования_Cookies_Friday_Assistant.md', 'text/plain; charset=utf-8')
     elif path == '/legal-content/user-agreement': self.serve_file('assets/documents/4_Пользовательское_соглашение_Friday_Assistant.md', 'text/plain; charset=utf-8')
     elif path == '/yandex_c41dc5a59f033293.html': self.serve_file('yandex_c41dc5a59f033293.html', 'text/html; charset=utf-8')
+    elif path == '/robot' or path.startswith('/robot/'):
+        _serve_robot(self, path)
     elif path == '/app.js': self.serve_file('app.js', 'application/javascript; charset=utf-8')
     elif path == '/ui.js': self.serve_file('ui.js', 'application/javascript; charset=utf-8') 
     elif path == '/media.js': self.serve_file('media.js', 'application/javascript; charset=utf-8') 
