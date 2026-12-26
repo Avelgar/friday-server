@@ -1,4 +1,5 @@
 import os
+import re
 import gzip
 import email.utils
 import urllib.parse
@@ -105,6 +106,16 @@ def send_static_file(handler, file_path, content_type, cache_control='no-cache',
     handler.end_headers()
     handler.wfile.write(body)
 
+def _current_asset_url(dist_root, ext):
+    """URL актуального ассета сборки (по index.html в dist/) с расширением ext, или None."""
+    try:
+        with open(os.path.join(dist_root, 'index.html'), encoding='utf-8') as f:
+            html = f.read()
+    except OSError:
+        return None
+    match = re.search(r'/robot/assets/[^"\']+' + re.escape(ext), html)
+    return match.group(0) if match else None
+
 def _serve_robot(self, path):
     """Отдать собранный фронт из robot/dist/ для URL под /robot/."""
     dist_root = os.path.abspath(ROBOT_DIST_DIR)
@@ -128,9 +139,25 @@ def _serve_robot(self, path):
     if os.path.isdir(target):
         target = os.path.join(target, 'index.html')
     if not os.path.isfile(target):
-        # Расширение в запросе есть — это отсутствующий ассет, отдаём честный 404.
-        # Без расширения — SPA-роут/главная страница, отдаём index.html.
+        # Расширение в запросе есть — это отсутствующий ассет. Особый случай:
+        # устаревший index.html из кеша телефона ссылается на хэш предыдущей
+        # сборки, которого в dist/ уже нет после пересборки. Без помощи
+        # страница на телефоне — чёрный экран (JS не загрузился): редиректим
+        # на актуальный ассет из текущего index.html. Без расширения —
+        # SPA-роут/главная страница, отдаём index.html.
         if rel_path and '.' in os.path.basename(rel_path):
+            ext = os.path.splitext(rel_path)[1].lower()
+            if rel_path.startswith('assets/') and ext in ('.js', '.css'):
+                location = _current_asset_url(dist_root, ext)
+                if location:
+                    self.send_response(302)
+                    self.send_header('Location', location)
+                    self.send_header('Cache-Control', 'no-cache')
+                    # Без Content-Length клиент на HTTP/1.1 будет ждать тело
+                    # до закрытия соединения (keep-alive) — фактически зависнет.
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
             self.send_error(404, "File Not Found")
             return
         target = os.path.join(dist_root, 'index.html')
