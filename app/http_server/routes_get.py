@@ -1,4 +1,6 @@
 import os
+import gzip
+import email.utils
 import urllib.parse
 import jwt
 from app.config.settings import JWT_SECRET
@@ -26,6 +28,82 @@ _ROBOT_CONTENT_TYPES = {
     '.wasm': 'application/wasm',
     '.ico': 'image/x-icon',
 }
+
+# Расширения, которые выгодно отдавать gzip'ом (JS робота без сжатия — 851 КБ,
+# STL-модели — до 4,4 МБ; gzip режет их примерно в 3,7 и 2 раза соответственно).
+_COMPRESSIBLE_EXTS = {'.html', '.css', '.js', '.mjs', '.json', '.map', '.svg', '.txt', '.md', '.stl', '.xml'}
+_GZIP_CACHE = {}
+
+def _gzip_bytes(file_path, st):
+    key = (file_path, st.st_mtime_ns, st.st_size)
+    cached = _GZIP_CACHE.get(key)
+    if cached is None:
+        with open(file_path, 'rb') as f:
+            cached = gzip.compress(f.read(), compresslevel=6, mtime=0)
+        _GZIP_CACHE[key] = cached
+    return cached
+
+def send_static_file(handler, file_path, content_type, cache_control='no-cache', download_name=None):
+    """Отдать файл с gzip по Accept-Encoding, ETag/Last-Modified и условными
+    запросами (304). По умолчанию 'no-cache': браузер при каждом заходе
+    переспрашивает, но неизменённый файл стоит лишь заголовки без тела —
+    так обновления (пересборка фронта, правки файлов) видны сразу, а не
+    после истечения эвристического кеша. Для хэшированных ассетов вызывающий
+    код передаёт длинный Cache-Control."""
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        handler.send_error(404, "File Not Found")
+        return
+
+    etag = '"%x-%x"' % (st.st_size, st.st_mtime_ns)
+    headers = getattr(handler, 'headers', None) or {}
+    if_none_match = headers.get('If-None-Match')
+    if_modified_since = headers.get('If-Modified-Since')
+
+    not_modified = bool(if_none_match and if_none_match.strip() == etag)
+    if not not_modified and if_modified_since and not if_none_match:
+        try:
+            ims_ts = email.utils.parsedate_to_datetime(if_modified_since).timestamp()
+            not_modified = int(st.st_mtime) <= int(ims_ts)
+        except Exception:
+            pass
+
+    def _send_validators():
+        handler.send_header('ETag', etag)
+        handler.send_header('Last-Modified', email.utils.formatdate(st.st_mtime, usegmt=True))
+        if cache_control:
+            handler.send_header('Cache-Control', cache_control)
+
+    if not_modified:
+        handler.send_response(304)
+        _send_validators()
+        handler.end_headers()
+        return
+
+    ext = os.path.splitext(file_path)[1].lower()
+    use_gzip = ext in _COMPRESSIBLE_EXTS and 'gzip' in (headers.get('Accept-Encoding') or '')
+    try:
+        body = _gzip_bytes(file_path, st) if use_gzip else None
+        if body is None:
+            with open(file_path, 'rb') as f:
+                body = f.read()
+    except OSError:
+        handler.send_error(404, "File Not Found")
+        return
+
+    handler.send_response(200)
+    handler.send_header('Content-Type', content_type)
+    if ext in _COMPRESSIBLE_EXTS:
+        handler.send_header('Vary', 'Accept-Encoding')
+    if use_gzip:
+        handler.send_header('Content-Encoding', 'gzip')
+    _send_validators()
+    handler.send_header('Content-Length', str(len(body)))
+    if download_name:
+        handler.send_header('Content-Disposition', f'attachment; filename="{download_name}"')
+    handler.end_headers()
+    handler.wfile.write(body)
 
 def _serve_robot(self, path):
     """Отдать собранный фронт из robot/dist/ для URL под /robot/."""
@@ -61,17 +139,18 @@ def _serve_robot(self, path):
             return
 
     content_type = _ROBOT_CONTENT_TYPES.get(os.path.splitext(target)[1].lower(), 'application/octet-stream')
-    try:
-        with open(target, 'rb') as f:
-            content = f.read()
-    except OSError:
-        self.send_error(404, "File Not Found")
-        return
-    self.send_response(200)
-    self.send_header('Content-Type', content_type)
-    self.send_header('Content-Length', str(len(content)))
-    self.end_headers()
-    self.wfile.write(content)
+
+    # Хэшированные ассеты сборки не меняются под тем же именем — их можно
+    # кешировать навсегда. index.html и модели живут под стабильными именами:
+    # 'no-cache' + ETag означает мгновенное подхватывание новой сборки
+    # (пересборка меняет хэши ассетов и mtime index.html), а неизменённые
+    # файлы при этом отдаются кодом 304 без тела.
+    rel_to_dist = os.path.relpath(target, dist_root)
+    if rel_to_dist.startswith('assets' + os.sep):
+        cache_control = 'public, max-age=31536000, immutable'
+    else:
+        cache_control = 'no-cache'
+    send_static_file(self, target, content_type, cache_control)
 
 def do_GET(self):
     parsed_path = urllib.parse.urlparse(self.path)
