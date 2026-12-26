@@ -99,8 +99,17 @@ class RobotRouteTests(unittest.TestCase):
         self.assertGreater(len(handler.wfile.getvalue()), 1000)
 
     def test_robot_missing_asset_is_404(self):
-        handler = _get('/robot/assets/no-such-file.js')
+        handler = _get('/robot/assets/no-such-file.png')
         self.assertEqual(handler.status, 404)
+
+    def test_robot_stale_hashed_asset_redirects_to_current(self):
+        # Телефон с устаревшим index.html из кеша запрашивает хэш предыдущей
+        # сборки, которого в dist/ больше нет: вместо 404 (чёрный экран без
+        # JS) редиректим на актуальный ассет из текущего index.html.
+        handler = _get('/robot/assets/index-oldhash0.js')
+        self.assertEqual(handler.status, 302)
+        self.assertTrue(handler.response_headers['location'].endswith('.js'))
+        self.assertIn('/robot/assets/', handler.response_headers['location'])
 
     def test_robot_extensionless_path_falls_back_to_index(self):
         handler = _get('/robot/some/deep/page')

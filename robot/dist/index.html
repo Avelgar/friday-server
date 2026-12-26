@@ -24,10 +24,45 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="/robot/assets/index-BKIjMqoT.js"></script>
-    <link rel="stylesheet" crossorigin href="/robot/assets/index-sAMUBsW6.css">
+    <script type="module" crossorigin src="/robot/assets/index-BiQY7qQS.js"></script>
+    <link rel="stylesheet" crossorigin href="/robot/assets/index-CoZh7bzX.css">
   </head>
   <body class="bg-[#0b1018] text-slate-100 antialiased overflow-hidden selection:bg-amber-500/30 selection:text-amber-200">
     <div id="root"></div>
+    <!-- Видимый фолбэк, если JS приложения не выполнился (устаревший Safari,
+         битая ссылка на ассет из кеша): без него — просто чёрный экран.
+         Скрывается сам, как только React смонтируется (см. src/main.tsx). -->
+    <div
+      id="boot-fallback"
+      hidden
+      style="position:fixed;inset:0;background:#0b1018;color:#e2e8f0;font-family:system-ui,sans-serif;padding:24px;text-align:center;z-index:50"
+    >
+      <div style="height:100%;display:flex;align-items:center;justify-content:center">
+      <div style="max-width:420px">
+        <p style="font-size:16px;line-height:1.5;margin:0 0 8px">Страница не загрузилась</p>
+        <p style="font-size:14px;line-height:1.5;color:#94a3b8;margin:0 0 16px">
+          Браузер не смог выполнить код приложения — обычно это устаревший кеш или старая
+          версия Safari. Попробуйте обновить страницу; если не поможет, откройте её в
+          приватной вкладке или обновите iOS.
+        </p>
+        <button
+          type="button"
+          onclick="location.reload()"
+          style="background:#f59e0b;color:#020617;border:0;border-radius:8px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer"
+        >
+          Обновить страницу
+        </button>
+      </div>
+      </div>
+    </div>
+    <script>
+      // Сторожевой таймер загрузки приложения (классический скрипт без
+      // современного синтаксиса — должен парситься даже старым Safari).
+      window.__robotBootTimer = setTimeout(function () {
+        if (!window.__robotBooted) {
+          document.getElementById('boot-fallback').hidden = false;
+        }
+      }, 10000);
+    </script>
   </body>
 </html>

@@ -8,6 +8,12 @@ import {defineConfig} from 'vite';
 // base -> /robot/assets/..., STL-модели код загружает через import.meta.env.BASE_URL.
 export default defineConfig({
   base: '/robot/',
+  build: {
+    // Цель сборки — Safari 15+ (iOS 15): дефолт Vite 8 ('baseline-widely-available')
+    // может выдавать синтаксис, который старый Safari не парсит, — тогда на айфоне
+    // страница остаётся просто чёрной (JS не выполняется, React не монтируется).
+    target: 'safari15',
+  },
   plugins: [react(), tailwindcss()],
   resolve: {
     dedupe: ['react', 'react-dom'],
