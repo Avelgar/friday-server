@@ -19,6 +19,7 @@ const DEFAULT_PARAMS: SimulationParams = {
   stepLiftMm: 18,
   massGrams: 1030, // 550g body + 480g (6x80g legs)
   comOffsetXMm: 0,
+  comOffsetZMm: -3.1, // аккум ~170г в пазу (-25мм) против DC-DC ~50г (+22мм)
   servoVoltage: 6,
   exploded: 0,
   showForceVectors: true,

@@ -32,6 +32,8 @@ export interface SimulationParams {
   massGrams: number;
   /** Center of mass longitudinal offset (mm, +forward / -rear) */
   comOffsetXMm: number;
+  /** Center of mass lateral offset (mm, -left / +right; -3.1mm with battery in top groove at Z=-25mm vs DC-DC at Z=+22mm) */
+  comOffsetZMm: number;
   /** Servo supply voltage (5.0V vs 6.0V) */
   servoVoltage: 5 | 6;
   /** Exploded view separation 0..1 */
@@ -357,6 +359,7 @@ export function stepHexapodSimulation(
     stepLiftMm,
     massGrams,
     comOffsetXMm,
+    comOffsetZMm,
     servoVoltage,
   } = params;
 
@@ -516,7 +519,7 @@ export function stepHexapodSimulation(
   }
 
   // Solve ground reaction distribution across stance feet
-  const forces = solveGroundReactions(stanceFeet, massGrams, comOffsetXMm, 0);
+  const forces = solveGroundReactions(stanceFeet, massGrams, comOffsetXMm, comOffsetZMm);
 
   const legs = {} as Record<LegId, LegSimulationState>;
   let maxFemurTorqueKgCm = 0;
@@ -572,12 +575,12 @@ export function stepHexapodSimulation(
 
   // Support polygon & static stability check
   const hull = convexHullXZ(stanceFeet.map((f) => [f.x, f.z]));
-  const stabilityMarginMm = polygonStabilityMargin([comOffsetXMm, 0], hull);
+  const stabilityMarginMm = polygonStabilityMargin([comOffsetXMm, comOffsetZMm], hull);
   const isStaticallyStable = stabilityMarginMm > 0;
 
   // Subtle dynamic tilt when CoM is outside support polygon or overloaded
   const bodyPitchRad = !isStaticallyStable ? clamp(-comOffsetXMm * 0.0008, -0.06, 0.06) : 0;
-  const bodyRollRad = 0;
+  const bodyRollRad = !isStaticallyStable ? clamp(comOffsetZMm * 0.0008, -0.06, 0.06) : 0;
 
   return {
     legs,
@@ -587,7 +590,7 @@ export function stepHexapodSimulation(
     avgLeverCm,
     workingLimitKgCm,
     stallLimitKgCm,
-    comWorld: [comOffsetXMm, bodyY + 24, 0],
+    comWorld: [comOffsetXMm, bodyY + 32, comOffsetZMm],
     supportPolygon: hull,
     isStaticallyStable,
     stabilityMarginMm,

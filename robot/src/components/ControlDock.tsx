@@ -408,7 +408,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
               {/* Mass, CoM, Voltage & Live Formula */}
               <div className="lg:col-span-5 space-y-3">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-3 gap-2.5">
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1">
                       <span className="text-slate-400">Масса</span>
@@ -427,7 +427,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1">
-                      <span className="text-slate-400">Сдвиг ЦТ (аккум)</span>
+                      <span className="text-slate-400">ЦТ X (вдоль)</span>
                       <span className="font-mono-num text-slate-200">
                         {params.comOffsetXMm > 0 ? `+${params.comOffsetXMm}` : params.comOffsetXMm} мм
                       </span>
@@ -439,6 +439,24 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                       step={1}
                       value={params.comOffsetXMm}
                       onChange={(e) => onChangeParams({ comOffsetXMm: Number(e.target.value) })}
+                      className="lab-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="text-slate-400">ЦТ Z (паз АКБ)</span>
+                      <span className="font-mono-num text-cyan-300">
+                        {params.comOffsetZMm > 0 ? `+${params.comOffsetZMm.toFixed(1)}` : params.comOffsetZMm.toFixed(1)} мм
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-15}
+                      max={15}
+                      step={0.5}
+                      value={params.comOffsetZMm}
+                      onChange={(e) => onChangeParams({ comOffsetZMm: Number(e.target.value) })}
                       className="lab-slider w-full"
                     />
                   </div>

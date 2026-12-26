@@ -108,46 +108,56 @@ function createContactShadowTexture(): THREE.CanvasTexture {
 function createElectronicsGroup(): { group: THREE.Group; batteryMesh: THREE.Group } {
   const group = new THREE.Group();
 
-  // Raspberry Pi 3B+ (85 x 56 mm) on body_bottom (centered around X=8.5, Z=0, Y=5.5)
+  // Raspberry Pi 3B+ (85 x 56 mm) on 4mm standoffs (Y=7.4mm bottom -> 8.2mm center),
+  // mounting holes at X=[-20.44, +37.50] => USB/Ethernet face rear (-X = -44mm)
   const rpiMat = new THREE.MeshStandardMaterial({ color: 0x156c3b, roughness: 0.45, metalness: 0.15 });
   const metalMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.85 });
   const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6, metalness: 0.2 });
 
   const rpiBoard = new THREE.Mesh(new THREE.BoxGeometry(85, 1.6, 56), rpiMat);
-  rpiBoard.position.set(8.5, 6.5, 0);
+  rpiBoard.position.set(-1.5, 8.2, 0);
   group.add(rpiBoard);
 
   // Ethernet + USB ports at rear (-X)
   const usb1 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
-  usb1.position.set(-25, 14.5, -16);
+  usb1.position.set(-35.5, 16.5, -16);
   const usb2 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
-  usb2.position.set(-25, 14.5, 1);
+  usb2.position.set(-35.5, 16.5, 1);
   const eth = new THREE.Mesh(new THREE.BoxGeometry(21, 13.5, 16), metalMat);
-  eth.position.set(-23, 14, 18);
-  const cpu = new THREE.Mesh(new THREE.BoxGeometry(14, 5, 14), darkMat);
-  cpu.position.set(12, 9.8, 0);
+  eth.position.set(-33.5, 15.8, 18);
+  const cpu = new THREE.Mesh(new THREE.BoxGeometry(14, 4, 14), darkMat);
+  cpu.position.set(2, 11.0, 0);
   group.add(usb1, usb2, eth, cpu);
 
-  // 2x PCA9685 boards (62.5 x 25.4 mm) left & right
+  // 2x PCA9685 boards (62.5 x 25.4 mm) raised on 9mm standoffs (Y=12.4mm bottom -> 13.2mm center)
+  // Power screw terminals centered along board length (X=0) and pressed to the INNER long edge toward RPi
   const pcaMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.42, metalness: 0.18 });
   const termMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.5, metalness: 0.1 });
+  const pinMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4, metalness: 0.3 });
   for (const side of [-1, 1]) {
     const pca = new THREE.Mesh(new THREE.BoxGeometry(62.5, 1.6, 25.4), pcaMat);
-    pca.position.set(0, 6.5, side * 44);
-    const term = new THREE.Mesh(new THREE.BoxGeometry(10, 9, 11), termMat);
-    term.position.set(-22, 11.5, side * 44);
-    group.add(pca, term);
+    pca.position.set(0, 13.2, side * 44);
+    const term = new THREE.Mesh(new THREE.BoxGeometry(11, 9, 8.5), termMat);
+    term.position.set(0, 18.2, side * (44 - 8.2));
+    const pins = new THREE.Mesh(new THREE.BoxGeometry(44, 7, 7), pinMat);
+    pins.position.set(3, 17.5, side * (44 + 7.2));
+    group.add(pca, term, pins);
   }
 
-  // Camera v1.3 at front bracket (X = 82)
+  // Camera OV5647 mounted upside-down on front bracket (X = 84.5mm), ribbon exiting from top
   const camPcb = new THREE.Mesh(new THREE.BoxGeometry(2, 24, 25), rpiMat);
-  camPcb.position.set(82, 21, 0);
+  camPcb.position.set(84.2, 20.0, 0);
   const camLens = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 5, 16), darkMat);
   camLens.rotation.z = Math.PI / 2;
-  camLens.position.set(85, 21, 0);
-  group.add(camPcb, camLens);
+  camLens.position.set(86.8, 17.5, 0);
+  const camRibbon = new THREE.Mesh(
+    new THREE.BoxGeometry(18, 1.2, 16),
+    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.55, metalness: 0.05 })
+  );
+  camRibbon.position.set(75, 32.2, 0);
+  group.add(camPcb, camLens, camRibbon);
 
-  // Battery & DC-DC on body_top (Y relative to body_top)
+  // Battery in body_top groove (Z_three = -25mm, 36.8mm wide channel)
   const batteryMesh = new THREE.Group();
   const batBody = new THREE.Mesh(
     new THREE.BoxGeometry(92, 20, 34),
@@ -483,12 +493,12 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
     bodyGroup.add(electronicsGroup);
     topDeckGroup.add(batteryMesh);
 
-    // DC-DC board on body_top
+    // DC-DC board on body_top 5mm standoffs (holes at X=[-32.5, +26.5], Y_cad=[-35.25, -8.75] => X=-3, Z_three=+22)
     const dcdcMesh = new THREE.Mesh(
       new THREE.BoxGeometry(64, 10, 30),
       new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.45, metalness: 0.2 })
     );
-    dcdcMesh.position.set(25, 13.5, -22);
+    dcdcMesh.position.set(-3, 13.4, 22);
     topDeckGroup.add(dcdcMesh);
 
     // Physics Overlay Group (world space)
@@ -732,8 +742,7 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
       };
     }
 
-    // 7. Load Real STL Models from <BASE_URL>models/*.stl
-    // BASE_URL = '/robot/' в проде (vite.config.ts), модели лежат в public/models/.
+    // 7. Load Real STL Models from /models/*.stl
     const manager = new THREE.LoadingManager();
     manager.onProgress = (_url, loaded, total) => {
       setLoadProgress(Math.round((loaded / Math.max(total, 1)) * 100));
@@ -775,16 +784,15 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
 
     let disposed = false;
 
-    const modelUrl = (name: string) => `${import.meta.env.BASE_URL}models/${name}`;
     Promise.all([
-      loadSTL(modelUrl('body_bottom.stl')),
-      loadSTL(modelUrl('body_top.stl')),
-      loadSTL(modelUrl('body_pillar.stl')),
-      loadSTL(modelUrl('coxa.stl')),
-      loadSTL(modelUrl('femur_v2.stl')),
-      loadSTL(modelUrl('foot.stl')),
-      loadSTL(modelUrl('spacer_6mm.stl')),
-      loadSTL(modelUrl('spacer_7mm.stl')),
+      loadSTL('/models/body_bottom.stl'),
+      loadSTL('/models/body_top.stl'),
+      loadSTL('/models/body_pillar.stl'),
+      loadSTL('/models/coxa.stl'),
+      loadSTL('/models/femur_v2.stl'),
+      loadSTL('/models/foot.stl'),
+      loadSTL('/models/spacer_6mm.stl'),
+      loadSTL('/models/spacer_7mm.stl'),
     ])
       .then(([bbGeo, btGeo, pillarGeo, coxaGeo, femurGeo, footGeo, spacerGeo, spacer7Geo]) => {
         if (disposed) return;
@@ -1006,7 +1014,7 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
 
       topDeckGroup.position.y = ROBOT_GEOMETRY.bodyTopBaseY + explodeOffset;
       pillarsGroup.position.y = explodeOffset * 0.45;
-      batteryMesh.position.set(curParams.comOffsetXMm * 0.8 - 10, 14, 15);
+      batteryMesh.position.set(2.5 + curParams.comOffsetXMm * 0.8, 13.4, -25);
 
       // Update CoM visual
       comSphere.position.set(summary.comWorld[0], summary.comWorld[1], summary.comWorld[2]);
