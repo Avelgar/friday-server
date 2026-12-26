@@ -360,16 +360,32 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
     const container = mountRef.current;
     if (!container) return;
 
-    // 1. Software WebGL detection
-    const isSoftwareGl = (() => {
+    // 1. Software WebGL detection + WebGL2 availability.
+    // Three.js требует WebGL2: на старых iOS/Safari его нет, и раньше
+    // создание рендерера просто падало исключением ДО загрузки моделей —
+    // страница навсегда оставалась на экране «Загрузка 3D-моделей… 0%».
+    // Теперь показываем понятную ошибку вместо бесконечной загрузки.
+    const webglProbe = (() => {
       const probe = document.createElement('canvas').getContext('webgl2');
-      if (!probe) return true;
+      if (!probe) return {supported: false, isSoftware: true};
       const ext = probe.getExtension('WEBGL_debug_renderer_info');
       const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
       const gpu = String(probe.getParameter(param));
       probe.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+      return {
+        supported: true,
+        isSoftware: /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu),
+      };
     })();
+    if (!webglProbe.supported) {
+      setLoadError('Этот браузер не поддерживает WebGL2, поэтому 3D-страница не может запуститься. Обновите iOS/Safari до актуальной версии и попробуйте снова.');
+      return;
+    }
+    const isSoftwareGl = webglProbe.isSoftware;
+    // Маленькие экраны (айфоны): ограничиваем разрешение рендера и отключаем
+    // тени — мобильным GPU полный retina-canvas с PCFSoft-тенями даётся
+    // тяжело (низкий FPS, троттлинг), а картинка почти не страдает.
+    const isSmallScreen = window.matchMedia?.('(max-width: 640px)').matches ?? false;
 
     // 2. Scene, Camera, Renderer
     const scene = new THREE.Scene();
@@ -742,7 +758,8 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
       };
     }
 
-    // 7. Load Real STL Models from /models/*.stl
+    // 7. Load Real STL Models from <BASE_URL>models/*.stl
+    // BASE_URL = '/robot/' в проде (vite.config.ts), модели лежат в public/models/.
     const manager = new THREE.LoadingManager();
     manager.onProgress = (_url, loaded, total) => {
       setLoadProgress(Math.round((loaded / Math.max(total, 1)) * 100));
@@ -784,16 +801,24 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
 
     let disposed = false;
 
-    Promise.all([
-      loadSTL('/models/body_bottom.stl'),
-      loadSTL('/models/body_top.stl'),
-      loadSTL('/models/body_pillar.stl'),
-      loadSTL('/models/coxa.stl'),
-      loadSTL('/models/femur_v2.stl'),
-      loadSTL('/models/foot.stl'),
-      loadSTL('/models/spacer_6mm.stl'),
-      loadSTL('/models/spacer_7mm.stl'),
-    ])
+    const modelUrl = (name: string) => `${import.meta.env.BASE_URL}models/${name}`;
+    const loadAllModels = Promise.all([
+      loadSTL(modelUrl('body_bottom.stl')),
+      loadSTL(modelUrl('body_top.stl')),
+      loadSTL(modelUrl('body_pillar.stl')),
+      loadSTL(modelUrl('coxa.stl')),
+      loadSTL(modelUrl('femur_v2.stl')),
+      loadSTL(modelUrl('foot.stl')),
+      loadSTL(modelUrl('spacer_6mm.stl')),
+      loadSTL(modelUrl('spacer_7mm.stl')),
+    ]);
+    // Без таймаута зависшая загрузка на мобильной сети выглядела как вечная
+    // страница загрузки — показываем ошибку вместо бесконечного лоадера.
+    const loadTimeout = new Promise<never>((_resolve, reject) => {
+      setTimeout(() => reject(new Error('MODEL_LOAD_TIMEOUT')), 60_000);
+    });
+
+    Promise.race([loadAllModels, loadTimeout])
       .then(([bbGeo, btGeo, pillarGeo, coxaGeo, femurGeo, footGeo, spacerGeo, spacer7Geo]) => {
         if (disposed) return;
 
@@ -929,7 +954,11 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
       })
       .catch((err) => {
         console.error('Failed to load STL models:', err);
-        setLoadError('Не удалось загрузить STL-модели из /models/.');
+        if (err instanceof Error && err.message === 'MODEL_LOAD_TIMEOUT') {
+          setLoadError('Загрузка 3D-моделей заняла больше 60 секунд — проверьте соединение и обновите страницу.');
+        } else {
+          setLoadError('Не удалось загрузить STL-модели робота.');
+        }
       });
 
     // 8. Click Raycasting to select any leg directly in 3D

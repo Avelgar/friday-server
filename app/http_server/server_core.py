@@ -39,18 +39,10 @@ class HTTPRequestHandler(BaseHTTPRequestHandler):
             logger.error(f"Ошибка при отправке SSE чанка: {e}")
 
     def serve_file(self, filename, content_type, download_name=None):
-        try:
-            file_path = os.path.join('/opt/friday', filename)
-            with open(file_path, 'rb') as f:
-                content = f.read()
-                self.send_response(200)
-                self.send_header('Content-type', content_type)
-                self.send_header('Content-Length', str(len(content)))
-                if download_name: self.send_header('Content-Disposition', f'attachment; filename="{download_name}"')
-                self.end_headers()
-                self.wfile.write(content)
-        except FileNotFoundError:
-            self.send_error(404, "File Not Found")
+        # Общая раздача статики: gzip по Accept-Encoding, ETag/304 и
+        # Cache-Control: no-cache (обновления файлов видны сразу).
+        file_path = os.path.join('/opt/friday', filename)
+        send_static_file(self, file_path, content_type, download_name=download_name)
 
     def redirect(self, url):
         self.send_response(302)

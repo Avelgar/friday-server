@@ -1,5 +1,6 @@
 """Tests for serving the robot page (robot/dist) under /robot/ by routes_get."""
 import glob
+import gzip
 import io
 import os
 import sys
@@ -30,9 +31,9 @@ from app.http_server.routes_get import ROBOT_DIST_DIR, do_GET  # noqa: E402
 class _FakeHandler:
     """Минимальный двойник HTTPRequestHandler: записывает ответ, ничего не шлёт в сокет."""
 
-    def __init__(self, path):
+    def __init__(self, path, headers=None):
         self.path = path
-        self.headers = {}
+        self.headers = headers or {}
         self.status = None
         self.response_headers = {}
         self.wfile = io.BytesIO()
@@ -60,8 +61,8 @@ class _FakeHandler:
         self.send_response(status_code)
 
 
-def _get(path):
-    handler = _FakeHandler(path)
+def _get(path, headers=None):
+    handler = _FakeHandler(path, headers)
     do_GET(handler)
     return handler
 
@@ -105,6 +106,35 @@ class RobotRouteTests(unittest.TestCase):
         handler = _get('/robot/some/deep/page')
         self.assertEqual(handler.status, 200)
         self.assertIn('text/html', handler.response_headers['content-type'])
+
+    def test_robot_gzip_when_accepted(self):
+        # Без gzip JS робота — 851 КБ, модели — мегабайты: на айфоне это и есть
+        # «бесконечная загрузка». С gzip браузер должен получить сжатое тело.
+        handler = _get('/robot/models/coxa.stl', {'Accept-Encoding': 'gzip'})
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(handler.response_headers['content-encoding'], 'gzip')
+        raw_size = os.path.getsize(os.path.join(ROBOT_DIST_DIR, 'models', 'coxa.stl'))
+        self.assertEqual(len(gzip.decompress(handler.wfile.getvalue())), raw_size)
+        self.assertLess(len(handler.wfile.getvalue()), raw_size)
+
+    def test_robot_etag_conditional_request(self):
+        first = _get('/robot/')
+        etag = first.response_headers['etag']
+
+        second = _get('/robot/', {'If-None-Match': etag})
+        self.assertEqual(second.status, 304)
+        self.assertEqual(second.wfile.getvalue(), b'')
+
+    def test_robot_cache_control_policy(self):
+        # index.html должен переспрашиваться (иначе старая сборка висит в кеше
+        # телефона после обновления), хэшированные ассеты — кешироваться надолго.
+        index = _get('/robot/')
+        self.assertEqual(index.response_headers['cache-control'], 'no-cache')
+
+        assets = glob.glob(os.path.join(ROBOT_DIST_DIR, 'assets', '*.js'))
+        self.assertTrue(assets)
+        asset = _get(f"/robot/assets/{os.path.basename(assets[0])}")
+        self.assertIn('immutable', asset.response_headers['cache-control'])
 
     def test_robot_path_traversal_blocked(self):
         for path in ('/robot/../app.js', '/robot/%2e%2e/app.js', '/robot/../../etc/passwd'):
