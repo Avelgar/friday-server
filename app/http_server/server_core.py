@@ -6,7 +6,7 @@ from socketserver import ThreadingMixIn
 
 logger = logging.getLogger("HTTP_Server")
 
-from app.http_server.routes_get import do_GET
+from app.http_server.routes_get import do_GET, send_static_file
 from app.http_server.routes_post import do_POST
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
