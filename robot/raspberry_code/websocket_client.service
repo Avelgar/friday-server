@@ -1,0 +1,22 @@
+[Unit]
+Description=Friday Hexapod WebSocket & Servo Client
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=avelgar
+WorkingDirectory=/home/avelgar/friday_client
+Environment=PYTHONUNBUFFERED=1
+Environment=SDL_VIDEODRIVER=dummy
+Environment=SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1
+Environment=JACK_NO_START_SERVER=1
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/avelgar/friday_client/venv/bin/python3 -u /home/avelgar/friday_client/main.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

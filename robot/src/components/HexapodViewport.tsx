@@ -105,43 +105,164 @@ function createContactShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createElectronicsGroup(): { group: THREE.Group; batteryMesh: THREE.Group } {
+function createWagoBlock(
+  ports: 3 | 5,
+  leverColor: number,
+  housingMat: THREE.Material,
+  leverMat: THREE.Material,
+  busMat: THREE.Material
+): THREE.Group {
+  const wago = new THREE.Group();
+  const width = ports === 5 ? 29.9 : 18.7; // real WAGO 221-415 / 221-413 widths (mm)
+  const height = 8.4;
+  const depth = 18.6;
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), housingMat);
+  wago.add(body);
+
+  // Internal copper bus bar strip visible through translucent polycarbonate
+  const bus = new THREE.Mesh(new THREE.BoxGeometry(width - 2.6, 1.4, 5.5), busMat);
+  bus.position.set(0, -1.2, -1.5);
+  wago.add(bus);
+
+  // Individual orange/colored locking levers for each port
+  const pitch = (width - 4.0) / ports;
+  const leverGeo = new THREE.BoxGeometry(pitch * 0.72, 2.2, 10.5);
+  for (let i = 0; i < ports; i++) {
+    const lever = new THREE.Mesh(leverGeo, leverMat);
+    const lx = -((ports - 1) * pitch) / 2 + i * pitch;
+    lever.position.set(lx, height / 2 + 0.9, -1.2);
+    wago.add(lever);
+  }
+  void leverColor;
+  return wago;
+}
+
+function addWireTube(
+  parent: THREE.Group,
+  points: [number, number, number][],
+  radius: number,
+  material: THREE.Material,
+  geometries: THREE.BufferGeometry[]
+): THREE.Mesh {
+  const vecs = points.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+  const curve = new THREE.CatmullRomCurve3(vecs, false, 'catmullrom', 0.35);
+  const tubularSegs = Math.max(18, points.length * 10);
+  const geo = new THREE.TubeGeometry(curve, tubularSegs, radius, 8, false);
+  geometries.push(geo);
+  const mesh = new THREE.Mesh(geo, material);
+  parent.add(mesh);
+  return mesh;
+}
+
+function createElectronicsGroup(): {
+  group: THREE.Group;
+  batteryMesh: THREE.Group;
+  topDeckWiring: THREE.Group;
+  interDeckWires: THREE.Group;
+  extraGeometries: THREE.BufferGeometry[];
+  extraMaterials: THREE.Material[];
+} {
   const group = new THREE.Group();
+  const topDeckWiring = new THREE.Group();
+  const interDeckWires = new THREE.Group();
+  const extraGeometries: THREE.BufferGeometry[] = [];
+  const extraMaterials: THREE.Material[] = [];
 
   // Raspberry Pi 3B+ (85 x 56 mm) on 4mm standoffs (Y=7.4mm bottom -> 8.2mm center),
   // mounting holes at X=[-20.44, +37.50] => USB/Ethernet face rear (-X = -44mm)
   const rpiMat = new THREE.MeshStandardMaterial({ color: 0x156c3b, roughness: 0.45, metalness: 0.15 });
   const metalMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.25, metalness: 0.85 });
   const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6, metalness: 0.2 });
+  const pcaMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.42, metalness: 0.18 });
+  const pinMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4, metalness: 0.3 });
+  const padCopperMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.3, metalness: 0.85 });
+  const wagoBodyMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    roughness: 0.22,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.68,
+  });
+  const wagoRedLeverMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.42, metalness: 0.08 });
+  const wagoDarkLeverMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.42, metalness: 0.12 });
+  const wireRedMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.48, metalness: 0.06 });
+  const wireBlackMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55, metalness: 0.08 });
+  const wireOrangeMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.48, metalness: 0.05 });
+  const wireBlueMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.48, metalness: 0.05 });
+  const wireGreenMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.48, metalness: 0.05 });
+  extraMaterials.push(
+    rpiMat,
+    metalMat,
+    darkMat,
+    pcaMat,
+    pinMat,
+    padCopperMat,
+    wagoBodyMat,
+    wagoRedLeverMat,
+    wagoDarkLeverMat,
+    wireRedMat,
+    wireBlackMat,
+    wireOrangeMat,
+    wireBlueMat,
+    wireGreenMat
+  );
 
+  // Raspberry Pi 3B+ (85 x 56 mm) on 4mm standoffs (Y=7.4mm bottom -> 8.2mm center),
+  // matching user's real photo: USB/Ethernet at rear (-X = -44mm), Ethernet on -Z edge,
+  // HDMI/microUSB/audio along -Z edge (facing PCA #1), 40-pin GPIO along +Z edge (facing PCA #2)!
   const rpiBoard = new THREE.Mesh(new THREE.BoxGeometry(85, 1.6, 56), rpiMat);
   rpiBoard.position.set(-1.5, 8.2, 0);
   group.add(rpiBoard);
 
-  // Ethernet + USB ports at rear (-X)
-  const usb1 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
-  usb1.position.set(-35.5, 16.5, -16);
-  const usb2 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
-  usb2.position.set(-35.5, 16.5, 1);
+  // Rear Ethernet (-Z) + 2x USB stacked ports (center & +Z) at -X
   const eth = new THREE.Mesh(new THREE.BoxGeometry(21, 13.5, 16), metalMat);
-  eth.position.set(-33.5, 15.8, 18);
+  eth.position.set(-33.5, 15.8, -18);
+  const usb2 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
+  usb2.position.set(-35.5, 16.5, -1);
+  const usb1 = new THREE.Mesh(new THREE.BoxGeometry(17, 15, 13), metalMat);
+  usb1.position.set(-35.5, 16.5, 16);
+  // microUSB, HDMI, and 3.5mm audio along -Z edge (matches image_bd8deb44.png)
+  const microUsb = new THREE.Mesh(new THREE.BoxGeometry(7.5, 3.0, 5.5), metalMat);
+  microUsb.position.set(31, 10.5, -25.5);
+  const hdmi = new THREE.Mesh(new THREE.BoxGeometry(15, 6.2, 11.5), metalMat);
+  hdmi.position.set(10, 12.1, -23.0);
+  const audioJack = new THREE.Mesh(new THREE.BoxGeometry(7, 6.0, 14), darkMat);
+  audioJack.position.set(-11, 12.0, -21.5);
   const cpu = new THREE.Mesh(new THREE.BoxGeometry(14, 4, 14), darkMat);
   cpu.position.set(2, 11.0, 0);
-  group.add(usb1, usb2, eth, cpu);
+  // 2x20 GPIO pin header along +Z edge (opposite HDMI/audio, facing PCA #2!)
+  const gpioHeader = new THREE.Mesh(new THREE.BoxGeometry(51, 3.0, 5.1), darkMat);
+  gpioHeader.position.set(6, 10.5, 24.5);
+  const gpioPins = new THREE.Mesh(new THREE.BoxGeometry(49, 4.5, 3.6), pinMat);
+  gpioPins.position.set(6, 12.2, 24.5);
+  // Printable slip-on guard cap covering unused pins 11..40 (public/models/rpi_gpio_guard_11_40.stl)
+  // Pins 1..10 sit at the +X end (X = +18.8..+31.5) and stay exposed for 3.3V, 5V, SDA, SCL, GND
+  const gpioGuardMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.5, metalness: 0.08 });
+  extraMaterials.push(gpioGuardMat);
+  const gpioGuard = new THREE.Mesh(new THREE.BoxGeometry(41.2, 10.8, 8.8), gpioGuardMat);
+  gpioGuard.position.set(-2.2, 14.4, 24.5);
+  group.add(eth, usb2, usb1, microUsb, hdmi, audioJack, cpu, gpioHeader, gpioPins, gpioGuard);
 
   // 2x PCA9685 boards (62.5 x 25.4 mm) raised on 9mm standoffs (Y=12.4mm bottom -> 13.2mm center)
-  // Power screw terminals centered along board length (X=0) and pressed to the INNER long edge toward RPi
-  const pcaMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.42, metalness: 0.18 });
-  const termMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.5, metalness: 0.1 });
-  const pinMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4, metalness: 0.3 });
+  // Green screw terminals REMOVED — replaced with direct-solder V+/GND copper pads at X=0, inner edge
   for (const side of [-1, 1]) {
     const pca = new THREE.Mesh(new THREE.BoxGeometry(62.5, 1.6, 25.4), pcaMat);
     pca.position.set(0, 13.2, side * 44);
-    const term = new THREE.Mesh(new THREE.BoxGeometry(11, 9, 8.5), termMat);
-    term.position.set(0, 18.2, side * (44 - 8.2));
+    // Servo channel pin rows along outer long edge
     const pins = new THREE.Mesh(new THREE.BoxGeometry(44, 7, 7), pinMat);
     pins.position.set(3, 17.5, side * (44 + 7.2));
-    group.add(pca, term, pins);
+    // Direct-solder V+ and GND pads where screw terminals were desoldered
+    const padVplus = new THREE.Mesh(new THREE.CylinderGeometry(1.7, 1.7, 0.8, 14), padCopperMat);
+    padVplus.position.set(-2.6, 14.3, side * (44 - 8.6));
+    const padGnd = new THREE.Mesh(new THREE.CylinderGeometry(1.7, 1.7, 0.8, 14), padCopperMat);
+    padGnd.position.set(2.6, 14.3, side * (44 - 8.6));
+    // Short-edge 6-pin logic headers (GND, OE, SCL, SDA, VCC, V+) at X = -29.2 and +29.2
+    const logicRear = new THREE.Mesh(new THREE.BoxGeometry(2.6, 4.5, 14.8), darkMat);
+    logicRear.position.set(-29.2, 16.0, side * 44);
+    const logicFront = new THREE.Mesh(new THREE.BoxGeometry(2.6, 4.5, 14.8), darkMat);
+    logicFront.position.set(29.2, 16.0, side * 44);
+    group.add(pca, pins, padVplus, padGnd, logicRear, logicFront);
   }
 
   // Camera OV5647 mounted upside-down on front bracket (X = 84.5mm), ribbon exiting from top
@@ -155,6 +276,7 @@ function createElectronicsGroup(): { group: THREE.Group; batteryMesh: THREE.Grou
     new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.55, metalness: 0.05 })
   );
   camRibbon.position.set(75, 32.2, 0);
+  extraMaterials.push(camRibbon.material as THREE.Material);
   group.add(camPcb, camLens, camRibbon);
 
   // Battery in body_top groove (Z_three = -25mm, 36.8mm wide channel)
@@ -172,9 +294,308 @@ function createElectronicsGroup(): { group: THREE.Group; batteryMesh: THREE.Grou
     new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.4, metalness: 0.1 })
   );
   xt60.position.set(-53, 0, 0);
+  extraMaterials.push(
+    batBody.material as THREE.Material,
+    batStrap.material as THREE.Material,
+    xt60.material as THREE.Material
+  );
   batteryMesh.add(batBody, batStrap, xt60);
 
-  return { group, batteryMesh };
+  // === TOP DECK WAGO-5 BLOCKS (placed cleanly between rear pillars, zero screw overlap!) ===
+  // Pillars sit at X=-55.6, Z=±34.4 (spanning Z=±26.4..±42.4).
+  // Placing WAGO-5 along X at X=-67, Z=±11 keeps them Z=[-20.3..-1.7] and [+1.7..+20.3]: >6mm clear of pillars!
+  const wago5Pos = createWagoBlock(5, 0xea580c, wagoBodyMat, wagoRedLeverMat, padCopperMat);
+  wago5Pos.position.set(-67, 7.6, -11);
+  const wago5Neg = createWagoBlock(5, 0x475569, wagoBodyMat, wagoDarkLeverMat, padCopperMat);
+  wago5Neg.position.set(-67, 7.6, 11);
+  topDeckWiring.add(wago5Pos, wago5Neg);
+
+  // DC-DC 4-terminal block ALL ON THE SAME REAR (-X = -35) SIDE (IN+, IN-, OUT+, OUT-)
+  const dcdcTermMat = new THREE.MeshStandardMaterial({ color: 0x059669, roughness: 0.48, metalness: 0.12 });
+  extraMaterials.push(dcdcTermMat);
+  const dcdcTermPositionsZ = [11.5, 18.5, 25.5, 32.5]; // IN+, IN-, OUT+, OUT-
+  for (const tz of dcdcTermPositionsZ) {
+    const tb = new THREE.Mesh(new THREE.BoxGeometry(6.5, 8.2, 5.8), dcdcTermMat);
+    tb.position.set(-37.2, 13.8, tz);
+    topDeckWiring.add(tb);
+  }
+
+  // 1) Battery XT60 (-50.5, 13.4, -25) -> WAGO-5 (+ at Z=-11, - at Z=+11) on top deck
+  addWireTube(
+    topDeckWiring,
+    [
+      [-57, 14.5, -26.5],
+      [-75, 14.0, -24.5],
+      [-77, 11.5, -18.5],
+      [-75, 8.0, -14.0],
+    ],
+    1.1,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    topDeckWiring,
+    [
+      [-57, 12.2, -23.5],
+      [-83, 12.0, -19.0],
+      [-83, 9.8, 4.0],
+      [-76, 8.0, 7.5],
+    ],
+    1.1,
+    wireBlackMat,
+    extraGeometries
+  );
+
+  // 2) WAGO-5 (+ and -) -> DC-DC IN+ (Z=11.5) and IN- (Z=18.5) on SAME rear (-X) face
+  addWireTube(
+    topDeckWiring,
+    [
+      [-58, 8.0, -3.5],
+      [-48, 12.0, -2.5],
+      [-44, 14.0, 6.0],
+      [-39.5, 14.0, 11.5],
+    ],
+    1.0,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    topDeckWiring,
+    [
+      [-58, 8.0, 5.5],
+      [-49, 11.5, 12.5],
+      [-44, 13.6, 17.5],
+      [-39.5, 14.0, 18.5],
+    ],
+    1.0,
+    wireBlackMat,
+    extraGeometries
+  );
+
+  // === LOWER DECK WAGO-3 BLOCKS (mounted cleanly on flat front deck ahead of RPi, zero screw overlap!) ===
+  // Front pillars are at X=+55.6, Z=±34.4 (spanning Z=±26.4..±42.4).
+  // WAGO-3 at X=+60, Z=±12 spans X=[+50.6..+69.4], Z=[±2.7..±21.3]: >5mm clear of pillars, >9mm clear of RPi!
+  const wago3Pos = createWagoBlock(3, 0xea580c, wagoBodyMat, wagoRedLeverMat, padCopperMat);
+  wago3Pos.position.set(60, 7.6, -12);
+  wago3Pos.rotation.y = Math.PI / 2;
+  const wago3Neg = createWagoBlock(3, 0x475569, wagoBodyMat, wagoDarkLeverMat, padCopperMat);
+  wago3Neg.position.set(60, 7.6, 12);
+  wago3Neg.rotation.y = Math.PI / 2;
+  group.add(wago3Pos, wago3Neg);
+
+  // 3) DC-DC OUT+ (Z=25.5) & OUT- (Z=32.5) on rear (-X) face -> wrap OUTSIDE open rear edge (X<-89) ->
+  // run cleanly in the 39.7mm open bay between body_bottom & body_top -> WAGO-3 (+ / -)
+  addWireTube(
+    interDeckWires,
+    [
+      [-39.5, 57.1, 25.5],
+      [-51, 59.5, 22.0],
+      [-86, 56.5, 19.0],
+      [-93.5, 42.0, 15.0],
+      [-93.5, 24.0, 5.0],
+      [-74, 23.0, -3.0],
+      [44, 23.0, -6.0],
+      [52, 13.0, -10.0],
+      [52, 8.6, -12.0],
+    ],
+    1.05,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    interDeckWires,
+    [
+      [-39.5, 57.1, 32.5],
+      [-53, 59.5, 31.0],
+      [-87, 56.0, 25.0],
+      [-96.0, 41.0, 20.0],
+      [-96.0, 21.0, 12.0],
+      [-74, 21.0, 6.0],
+      [44, 21.0, 8.0],
+      [52, 13.0, 10.0],
+      [52, 8.6, 12.0],
+    ],
+    1.05,
+    wireBlackMat,
+    extraGeometries
+  );
+
+  // 4) WAGO-5 (+ and -) -> inline slim 5V UBEC (hanging cleanly in rear inter-deck cable bay) -> RPi 5V (pin 2) & GND (pin 6)
+  const ubecGroup = new THREE.Group();
+  ubecGroup.position.set(-68, 26.0, 26.5);
+  const ubecMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.42, metalness: 0.12 });
+  const ubecLabelMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.08 });
+  const ubecGeo = new THREE.BoxGeometry(26, 5.8, 12.5);
+  const ubecLabelGeo = new THREE.BoxGeometry(16, 6.1, 6.5);
+  extraMaterials.push(ubecMat, ubecLabelMat);
+  extraGeometries.push(ubecGeo, ubecLabelGeo);
+  ubecGroup.add(new THREE.Mesh(ubecGeo, ubecMat), new THREE.Mesh(ubecLabelGeo, ubecLabelMat));
+  interDeckWires.add(ubecGroup);
+
+  // 4a) WAGO-5 (+ and -) -> UBEC IN (rear side X=-81)
+  addWireTube(
+    interDeckWires,
+    [
+      [-79, 51.0, -10.0],
+      [-91.5, 46.0, -10.0],
+      [-91.5, 27.5, 16.0],
+      [-86.0, 27.2, 23.5],
+      [-80.5, 27.0, 24.5],
+    ],
+    0.85,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    interDeckWires,
+    [
+      [-79, 51.0, 15.0],
+      [-91.5, 44.0, 18.0],
+      [-91.5, 25.0, 25.0],
+      [-86.0, 25.0, 28.0],
+      [-80.5, 25.0, 28.5],
+    ],
+    0.85,
+    wireBlackMat,
+    extraGeometries
+  );
+
+  // 4b) UBEC OUT (front side X=-55, regulated 5V / GND) -> RPi 5V (pin 2) & GND (pin 6) on +Z GPIO edge
+  addWireTube(
+    interDeckWires,
+    [
+      [-55.5, 27.0, 24.5],
+      [-42.0, 25.5, 26.5],
+      [18.0, 22.0, 27.0],
+      [28.0, 13.6, 25.2],
+    ],
+    0.82,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    interDeckWires,
+    [
+      [-55.5, 25.0, 28.5],
+      [-42.0, 24.0, 29.0],
+      [16.0, 20.5, 29.0],
+      [23.0, 13.6, 25.2],
+    ],
+    0.82,
+    wireBlackMat,
+    extraGeometries
+  );
+
+  // 5) WAGO-3 (+ and -) -> direct solder pads on BOTH PCA9685 boards (V+ / GND, above deck Y>=14.5)
+  // PCA #1 (left, Z=-44 -> pads at Z=-35.4)
+  addWireTube(
+    group,
+    [
+      [52, 8.4, -17.0],
+      [44, 14.0, -25.0],
+      [22, 16.0, -32.5],
+      [-2.6, 14.8, -35.4],
+    ],
+    0.95,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    group,
+    [
+      [52, 8.4, 7.0],
+      [46, 18.5, 0.0],
+      [44, 18.0, -24.0],
+      [24, 17.5, -34.0],
+      [2.6, 14.8, -35.4],
+    ],
+    0.95,
+    wireBlackMat,
+    extraGeometries
+  );
+  // PCA #2 (right, Z=+44 -> pads at Z=+35.4)
+  addWireTube(
+    group,
+    [
+      [52, 8.4, -7.0],
+      [47, 19.5, 2.0],
+      [44, 17.5, 25.0],
+      [22, 16.0, 32.5],
+      [-2.6, 14.8, 35.4],
+    ],
+    0.95,
+    wireRedMat,
+    extraGeometries
+  );
+  addWireTube(
+    group,
+    [
+      [52, 8.4, 17.0],
+      [44, 14.0, 26.0],
+      [22, 16.0, 33.0],
+      [2.6, 14.8, 35.4],
+    ],
+    0.95,
+    wireBlackMat,
+    extraGeometries
+  );
+
+  // 6) Raspberry Pi GPIO (+Z edge: pins 1=3.3V, 3=SDA, 5=SCL, 9=GND) -> 4 wires -> PCA #2 (-X USB-side logic header)
+  const rpiToPca2: [number, THREE.Material, number][] = [
+    [29.0, wireOrangeMat, 39.5], // 3.3V -> VCC
+    [26.5, wireBlueMat, 42.0],   // SDA1 -> SDA
+    [24.0, wireGreenMat, 44.5],  // SCL1 -> SCL
+    [19.0, wireBlackMat, 49.5],  // GND  -> GND
+  ];
+  for (let i = 0; i < rpiToPca2.length; i++) {
+    const [gx, mat, tz] = rpiToPca2[i];
+    const spread = i * 1.3;
+    addWireTube(
+      group,
+      [
+        [gx, 13.8, 23.6],
+        [gx - 2, 19.5 + spread * 0.35, 30.0],
+        [-10, 20.5 + spread * 0.45, 32.0 + spread * 0.45],
+        [-37, 18.0, tz],
+        [-29.2, 16.8, tz],
+      ],
+      0.52,
+      mat,
+      extraGeometries
+    );
+  }
+
+  // 7) PCA #2 (-X USB-side logic header) -> 4 daisy-chain wires RIGHT BEHIND USB/ETH -> PCA #1 (-X logic header)
+  const pca2ToPca1: [number, THREE.Material][] = [
+    [0, wireOrangeMat], // VCC (3.3V)
+    [2.5, wireBlueMat], // SDA
+    [5.0, wireGreenMat], // SCL
+    [10.0, wireBlackMat], // GND
+  ];
+  for (let i = 0; i < pca2ToPca1.length; i++) {
+    const [offset, mat] = pca2ToPca1[i];
+    const z2 = 39.5 + offset;
+    const z1 = -39.5 - offset;
+    const xArc = -50.5 - i * 1.8; // neatly clears USB/ETH jacks (-44) while staying well inside body rear
+    const yArc = 14.0 + i * 1.2;
+    addWireTube(
+      group,
+      [
+        [-29.2, 16.8, z2],
+        [-40.0, 17.5, z2],
+        [xArc, yArc, 22],
+        [xArc, yArc, -22],
+        [-40.0, 17.5, z1],
+        [-29.2, 16.8, z1],
+      ],
+      0.52,
+      mat,
+      extraGeometries
+    );
+  }
+
+  group.add(interDeckWires);
+  return { group, batteryMesh, topDeckWiring, interDeckWires, extraGeometries, extraMaterials };
 }
 
 function createMG90SServo(sharedMats: {
@@ -398,16 +819,23 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
     const camera = new THREE.PerspectiveCamera(42, width / height, 2, 4500);
     camera.position.set(275, 205, 275);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setLoadError('Не удалось создать WebGL-контекст. Попробуйте обновить браузер или отключить экономию энергии/батареи для этой страницы.');
+      return;
+    }
     renderer.setSize(width, height);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    const maxPixelRatio = isSmallScreen ? 1.5 : 2;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, maxPixelRatio));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
-    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.enabled = !isSoftwareGl && !isSmallScreen;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
 
@@ -505,9 +933,16 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
     const pillarsGroup = new THREE.Group();
     bodyGroup.add(pillarsGroup);
 
-    const { group: electronicsGroup, batteryMesh } = createElectronicsGroup();
+    const {
+      group: electronicsGroup,
+      batteryMesh,
+      topDeckWiring,
+      interDeckWires,
+      extraGeometries,
+      extraMaterials,
+    } = createElectronicsGroup();
     bodyGroup.add(electronicsGroup);
-    topDeckGroup.add(batteryMesh);
+    topDeckGroup.add(batteryMesh, topDeckWiring);
 
     // DC-DC board on body_top 5mm standoffs (holes at X=[-32.5, +26.5], Y_cad=[-35.25, -8.75] => X=-3, Z_three=+22)
     const dcdcMesh = new THREE.Mesh(
@@ -639,35 +1074,35 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
       coxaHorn.rotation.y = cfg.baseYaw + Math.PI;
       topDeckGroup.add(coxaHorn);
 
-      // 2) Femur Proximal MG90S: shaft at (0, 0, +Z), center offset -5.5 along raw +X
+      // 2) Femur Proximal MG90S: shaft at (0, 0, -Z) matching mirrored coxa.stl horn slot on -Z
       const femurServo1 = createMG90SServo(servoSharedMats);
-      femurServo1.position.set(-5.5 * ca, -5.5 * sa, 3.6);
+      femurServo1.position.set(-5.5 * ca, 5.5 * sa, -3.6);
       femurServo1.rotation.order = 'ZYX';
-      femurServo1.rotation.x = Math.PI / 2;
-      femurServo1.rotation.z = femurAngleAlign;
+      femurServo1.rotation.x = -Math.PI / 2;
+      femurServo1.rotation.z = -femurAngleAlign;
       femurRoot.add(femurServo1);
 
-      // Femur-1 white horn seated inside coxa.stl +Z arch slot (arm points -X toward body)
+      // Femur-1 white horn seated inside mirrored coxa.stl -Z arch slot (arm points -X toward body)
       const femur1Horn = createMG90SHorn(servoSharedMats);
-      femur1Horn.position.set(ROBOT_GEOMETRY.coxaLengthMm, 0, 23.2);
+      femur1Horn.position.set(ROBOT_GEOMETRY.coxaLengthMm, 0, -23.2);
       femur1Horn.rotation.order = 'ZYX';
-      femur1Horn.rotation.x = Math.PI / 2;
+      femur1Horn.rotation.x = -Math.PI / 2;
       femur1Horn.rotation.z = Math.PI;
       coxaRoot.add(femur1Horn);
 
-      // 3) Femur Distal MG90S: shaft at (femurLengthMm, 0, +Z), center offset +5.5 along raw +X
+      // 3) Femur Distal MG90S: shaft at (femurLengthMm, 0, -Z) matching unmirrored foot.stl horn slot on -Z
       const femurServo2 = createMG90SServo(servoSharedMats);
-      femurServo2.position.set(ROBOT_GEOMETRY.femurLengthMm + 5.5 * ca, 5.5 * sa, 3.6);
+      femurServo2.position.set(ROBOT_GEOMETRY.femurLengthMm + 5.5 * ca, -5.5 * sa, -3.6);
       femurServo2.rotation.order = 'ZYX';
-      femurServo2.rotation.x = Math.PI / 2;
-      femurServo2.rotation.z = femurAngleAlign + Math.PI;
+      femurServo2.rotation.x = -Math.PI / 2;
+      femurServo2.rotation.z = -(femurAngleAlign + Math.PI);
       femurRoot.add(femurServo2);
 
-      // Femur-2 white horn seated inside mirrored foot.stl +Z arch slot (arm points +X toward foot tip)
+      // Femur-2 white horn seated inside unmirrored foot.stl -Z arch slot (arm points +X toward foot tip)
       const femur2Horn = createMG90SHorn(servoSharedMats);
-      femur2Horn.position.set(0, 0, 23.2);
+      femur2Horn.position.set(0, 0, -23.2);
       femur2Horn.rotation.order = 'ZYX';
-      femur2Horn.rotation.x = Math.PI / 2;
+      femur2Horn.rotation.x = -Math.PI / 2;
       femur2Horn.rotation.z = 0;
       footRoot.add(femur2Horn);
 
@@ -675,7 +1110,7 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
       const torqueRingGeo = new THREE.TorusGeometry(10.5, 1.5, 10, 24);
       const torqueRingMat = new THREE.MeshBasicMaterial({ color: 0x10b981 });
       const femurTorqueRing = new THREE.Mesh(torqueRingGeo, torqueRingMat);
-      femurTorqueRing.position.set(0, 0, 26.5);
+      femurTorqueRing.position.set(0, 0, -26.5);
       femurRoot.add(femurTorqueRing);
 
       // Floor contact pad ring under foot
@@ -774,8 +1209,8 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
         stlLoader.load(path, resolve, undefined, reject);
       });
 
-    const disposableGeometries: THREE.BufferGeometry[] = [];
-    const disposableMaterials: THREE.Material[] = [];
+    const disposableGeometries: THREE.BufferGeometry[] = [...extraGeometries];
+    const disposableMaterials: THREE.Material[] = [...extraMaterials];
 
     const bodyBottomMat = new THREE.MeshStandardMaterial({
       color: 0x1e293b,
@@ -863,25 +1298,16 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
         coxaGeo.rotateX(-Math.PI / 2);
         coxaGeo.computeVertexNormals();
 
-        // Femur_v2: align true proximal shaft (-9.535, +9.77, 11.28) -> (0,0,0) and distal shaft -> (+33.675, 0, 0)
+        // Femur_v2: align true proximal shaft (-9.535, +9.77, 11.28) -> (0,0,0), distal -> (+33.675, 0, 0),
+        // then rotate 180 deg around X so servo shafts face -Z (matching mirrored coxa.stl & unmirrored foot.stl)
         femurGeo.translate(9.535, -9.77, -11.28);
         femurGeo.rotateZ(femurAngleAlign);
+        femurGeo.rotateX(Math.PI);
         femurGeo.computeVertexNormals();
 
-        // Foot: center arch pivot (-33, 0, 11.25) -> (0,0,0), rotateX(+PI/2) so tip points -Y,
-        // then mirror horizontally across Z so the horn slot faces +Z (matching femurServo2)
+        // Foot: center arch pivot (-33, 0, 11.25) -> (0,0,0), rotateX(+PI/2) so tip points -Y and horn slot faces -Z
         footGeo.translate(33.0, 0, -11.25);
         footGeo.rotateX(Math.PI / 2);
-        footGeo.scale(1, 1, -1);
-        const footPos = footGeo.getAttribute('position');
-        for (let i = 0; i < footPos.count; i += 3) {
-          const x1 = footPos.getX(i + 1);
-          const y1 = footPos.getY(i + 1);
-          const z1 = footPos.getZ(i + 1);
-          footPos.setXYZ(i + 1, footPos.getX(i + 2), footPos.getY(i + 2), footPos.getZ(i + 2));
-          footPos.setXYZ(i + 2, x1, y1, z1);
-        }
-        footPos.needsUpdate = true;
         footGeo.computeVertexNormals();
 
         // Spacer 6mm: cylinder axis is already Z=[0..6mm], matching transverse joint axis Z
@@ -938,13 +1364,13 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
           rig.footRoot.add(tMesh);
           interactiveMeshes.push(tMesh);
 
-          // 6mm spacers on the -Z bearing sides (femur inside foot arch & inside coxa arch)
+          // 6mm spacers on the +Z bearing sides (femur inside foot arch & inside coxa arch)
           const s2 = new THREE.Mesh(spacerGeo, spacerMat);
-          s2.position.set(0, 0, -17.3);
+          s2.position.set(0, 0, 11.3);
           rig.footRoot.add(s2);
 
           const cs2 = new THREE.Mesh(spacerGeo, spacerMat);
-          cs2.position.set(0, 0, -17.3);
+          cs2.position.set(0, 0, 11.3);
           rig.femurRoot.add(cs2);
         }
 
@@ -1044,6 +1470,7 @@ export const HexapodViewport: React.FC<HexapodViewportProps> = ({
       topDeckGroup.position.y = ROBOT_GEOMETRY.bodyTopBaseY + explodeOffset;
       pillarsGroup.position.y = explodeOffset * 0.45;
       batteryMesh.position.set(2.5 + curParams.comOffsetXMm * 0.8, 13.4, -25);
+      interDeckWires.visible = curParams.exploded < 0.25;
 
       // Update CoM visual
       comSphere.position.set(summary.comWorld[0], summary.comWorld[1], summary.comWorld[2]);
